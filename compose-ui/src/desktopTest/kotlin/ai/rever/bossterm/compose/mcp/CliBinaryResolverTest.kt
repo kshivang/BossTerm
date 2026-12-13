@@ -132,6 +132,100 @@ class CliBinaryResolverTest {
         }
     }
 
+    private fun pathOf(vararg entries: String) = entries.joinToString(File.pathSeparator)
+
+    @Test
+    fun `child PATH keeps the inherited PATH first and appends head, interpreter and extra dirs`() {
+        val (binDir, bin) = tempDirWithExecutable("codex")
+        val usrBin = File("/usr/bin").path
+        val bin2 = File("/bin").path
+        val nvm = File("/home/someone/.nvm/versions/node/v22/bin").path
+        val volta = File("/home/someone/.volta/bin").path
+        val path = CliBinaryResolver.childPath(
+            resolvedHead = bin.absolutePath,
+            // Blank entries are dropped; an extra already on PATH is not repeated.
+            inheritedPath = pathOf(usrBin, "", bin2),
+            interpreterDirs = listOf(File(nvm)),
+            extraDirs = listOf(File(usrBin), File(volta))
+        )
+        assertEquals(listOf(usrBin, bin2, binDir.absolutePath, nvm, volta), path!!.split(File.pathSeparatorChar))
+    }
+
+    @Test
+    fun `child PATH never moves a head dir the user already has on PATH`() {
+        // Launched from a terminal with an ordered PATH: the user's preferred toolchain dir
+        // must stay ahead of the CLI's own dir, or the CLI would pick up a different node.
+        val (binDir, bin) = tempDirWithExecutable("gemini")
+        val preferred = File("/home/someone/.nvm/versions/node/v22/bin").path
+        val inherited = pathOf(preferred, binDir.absolutePath + File.separator)
+        val path = CliBinaryResolver.childPath(bin.absolutePath, inherited, emptyList(), emptyList())
+        assertEquals(listOf(preferred, binDir.absolutePath), path!!.split(File.pathSeparatorChar))
+    }
+
+    @Test
+    fun `child PATH leaves a non-absolute head alone`() {
+        assertEquals(null, CliBinaryResolver.childPath("codex", "/usr/bin", emptyList(), listOf(File("/opt/homebrew/bin"))))
+    }
+
+    @Test
+    fun `interpreter dir is looked up only for a node script with no node beside it`() {
+        val (dir, binary) = tempDirWithExecutable("claude") // `#!/bin/sh`: not a node script
+        val script = File(dir, "codex").apply {
+            writeText("#!/usr/bin/env node\nconsole.log('hi')\n")
+            setExecutable(true)
+            deleteOnExit()
+        }
+        val nodeElsewhere = File(createTempDirectory("cli-resolver-node").toFile(), "node")
+        val lookups = mutableListOf<String>()
+        val resolveNode = { lookups += "node"; nodeElsewhere.absolutePath }
+
+        assertEquals(emptyList<File>(), CliBinaryResolver.interpreterDirs(binary, resolveNode))
+        assertEquals(emptyList<String>(), lookups)
+        assertEquals(listOf(nodeElsewhere.parentFile), CliBinaryResolver.interpreterDirs(script, resolveNode))
+
+        // node beside the script (the npm/Homebrew/nvm layout): the head dir already covers it.
+        File(dir, "node").apply { writeText("#!/bin/sh\n"); setExecutable(true); deleteOnExit() }
+        lookups.clear()
+        assertEquals(emptyList<File>(), CliBinaryResolver.interpreterDirs(script, resolveNode))
+        assertEquals(emptyList<String>(), lookups)
+
+        // An unresolved node (bare name back) adds nothing.
+        File(dir, "node").delete()
+        assertEquals(emptyList<File>(), CliBinaryResolver.interpreterDirs(script) { "node" })
+    }
+
+    @Test
+    fun `env-node script finds its interpreter under a bare PATH, beside it or elsewhere`() {
+        // The real failure: a Finder-launched app spawns an npm CLI (`#!/usr/bin/env node`)
+        // with PATH=/usr/bin:/bin, and env cannot find node. A fake interpreter stands in
+        // for node so the test does not depend on one being installed.
+        assumeFalse(ShellCustomizationUtils.isWindows())
+        val bare = "/usr/bin:/bin"
+        fun cliIn(dir: File) = File(dir, "fake-cli").apply {
+            writeText("#!/usr/bin/env fake-node\n")
+            setExecutable(true)
+            deleteOnExit()
+        }
+        fun exitCode(cli: File, path: String?): Int = ProcessBuilder(cli.absolutePath)
+            .redirectErrorStream(true)
+            .also { builder -> path?.let { builder.environment()["PATH"] = it } }
+            .start()
+            .also { it.inputStream.readBytes() }
+            .waitFor()
+
+        // Interpreter beside the CLI (npm global under Homebrew or nvm).
+        val (sameDir, _) = tempDirWithExecutable("fake-node")
+        val besideCli = cliIn(sameDir)
+        assertEquals(127, exitCode(besideCli, bare))
+        assertEquals(0, exitCode(besideCli, CliBinaryResolver.childPath(besideCli.absolutePath, bare, emptyList(), emptyList())))
+
+        // Interpreter elsewhere (custom npm prefix, node from nvm): only interpreterDirs reaches it.
+        val (nodeDir, _) = tempDirWithExecutable("fake-node")
+        val prefixCli = cliIn(createTempDirectory("cli-resolver-prefix").toFile().apply { deleteOnExit() })
+        assertEquals(127, exitCode(prefixCli, CliBinaryResolver.childPath(prefixCli.absolutePath, bare, emptyList(), emptyList())))
+        assertEquals(0, exitCode(prefixCli, CliBinaryResolver.childPath(prefixCli.absolutePath, bare, listOf(nodeDir), emptyList())))
+    }
+
     @Test
     fun `well-known dirs include the usual install locations`() {
         val dirs = CliBinaryResolver.wellKnownDirs("/Users/someone").map { it.path }

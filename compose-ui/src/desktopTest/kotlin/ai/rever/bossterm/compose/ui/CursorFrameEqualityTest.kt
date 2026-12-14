@@ -17,7 +17,7 @@ import kotlin.test.assertNotEquals
  * not touch the caret must not invalidate the cursor layer" is exactly the predicate below -
  * which is why it can be pinned with a plain assertion instead of a UI harness.
  */
-class CursorFrameEqualityTest {
+class CursorFrameEqualityTest : ai.rever.bossterm.compose.SkikoRenderingTest() {
 
     private fun frame(
         x: Int = 4,

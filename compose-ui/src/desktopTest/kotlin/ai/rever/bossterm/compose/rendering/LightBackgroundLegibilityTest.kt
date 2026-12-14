@@ -35,7 +35,7 @@ import kotlin.test.assertTrue
  * Reproduces what Claude Code emits: `ESC[38;2;255;255;255m` on a light host theme,
  * whose paper floor is `BossBlueprintLightColorScheme.ink`.
  */
-class LightBackgroundLegibilityTest {
+class LightBackgroundLegibilityTest : ai.rever.bossterm.compose.SkikoRenderingTest() {
 
     private val paper = Color(0xFFF5F7FB)
     private val cellWidth = 10f

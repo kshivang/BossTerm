@@ -11,7 +11,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
-class SharedRenderingBoundaryTest {
+class SharedRenderingBoundaryTest : ai.rever.bossterm.compose.SkikoRenderingTest() {
     private fun restrictedLoader(): URLClassLoader {
         val parent = javaClass.classLoader
         val source = ImageRenderer::class.java.protectionDomain.codeSource.location

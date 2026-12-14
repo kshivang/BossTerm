@@ -28,7 +28,8 @@ class FilePathResolverTest {
         val path = "/usr/bin/ls"
         val resolved = FilePathResolver.resolvePath(path, null)
         assertNotNull(resolved)
-        assertEquals("/usr/bin/ls", resolved.path)
+        // The executable or one of its parent directories may be a symlink.
+        assertEquals(File(path).canonicalFile, resolved)
     }
 
     @Test

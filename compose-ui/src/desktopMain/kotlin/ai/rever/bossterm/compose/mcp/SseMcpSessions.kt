@@ -12,9 +12,12 @@ import io.ktor.server.sse.sse
 import io.modelcontextprotocol.kotlin.sdk.server.DnsRebindingProtection
 import io.modelcontextprotocol.kotlin.sdk.server.Server
 import io.modelcontextprotocol.kotlin.sdk.server.SseServerTransport
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.slf4j.LoggerFactory
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Duration
@@ -38,9 +41,13 @@ import kotlin.time.Duration.Companion.seconds
  *  - A periodic SSE comment ([heartbeatPeriod]) makes the dead peer observable: the write
  *    after the peer's FIN/RST fails, Ktor cancels the handler, and the handler's `finally`
  *    runs. SSE comments are ignored by spec-compliant clients, so live clients see nothing.
- *  - The `finally` drops the transport from [transports] and closes it, which cascades to
+ *  - The `finally` drops the transport from [connections] and closes it, which cascades to
  *    `ServerSession.onClose` and removal from the server's session registry. It runs for
- *    every way a handler can end: peer gone, engine stop, or a failed handshake.
+ *    every way a handler can end: peer gone, engine stop, [closeAll], or a failed handshake.
+ *
+ * Whoever removes a connection from [connections] closes it, so a connection is closed once:
+ * by its own handler, or by [closeAll], which also cancels the handler so it cannot stay
+ * parked on a transport that is already closed.
  *
  * [serverFor] is asked for the [Server] of each new connection: a shared instance (the
  * in-process manager) or a fresh one per connection (the daemon). Either way nothing here
@@ -54,17 +61,20 @@ internal class SseMcpSessions(
 
     private val log = LoggerFactory.getLogger(SseMcpSessions::class.java)
 
-    private val transports = ConcurrentHashMap<String, SseServerTransport>()
+    private class Connection(val transport: SseServerTransport, val handler: Job?)
+
+    private val connections = ConcurrentHashMap<String, Connection>()
 
     /** Live SSE connections; observability for tests and diagnostics. */
     val sessionCount: Int
-        get() = transports.size
+        get() = connections.size
 
     /** Body of the `sse { }` handler: serve one client until its connection ends. */
     suspend fun serve(session: ServerSSESession) {
         val transport = SseServerTransport(postEndpoint, session)
         val id = transport.sessionId
-        transports[id] = transport
+        val connection = Connection(transport, currentCoroutineContext()[Job])
+        connections[id] = connection
         try {
             // createSession starts the transport, which sends the `endpoint` event the client
             // needs before it can POST; the heartbeat starts after it so that event goes first.
@@ -72,8 +82,15 @@ internal class SseMcpSessions(
             session.heartbeat { period = heartbeatPeriod }
             awaitCancellation()
         } finally {
-            transports.remove(id, transport)
-            transport.closeQuietly()
+            // Caught whole, not just inside closeQuietly: after an embedding host hot-swaps the
+            // plugin, this can run on a classloader that is already closed, and entering
+            // closeQuietly for the first time loads a class. That error must end here, not in
+            // the engine's coroutine (the same failure BossTermMcpManager's warm-up guards).
+            try {
+                if (connections.remove(id, connection)) transport.closeQuietly()
+            } catch (t: Throwable) {
+                log.warn("Failed to release SSE MCP session {}: {}", id, t.toString())
+            }
         }
     }
 
@@ -83,28 +100,39 @@ internal class SseMcpSessions(
             "$SESSION_ID_PARAM query parameter is not provided",
             status = HttpStatusCode.BadRequest
         )
-        val transport = transports[id] ?: return call.respondText(
+        val connection = connections[id] ?: return call.respondText(
             "Session not found",
             status = HttpStatusCode.NotFound
         )
-        transport.handlePostMessage(call)
+        connection.transport.handlePostMessage(call)
     }
 
-    /** Engine stop: close every transport so nothing outlives the bind. */
+    /**
+     * Engine stop: close every transport and cancel every handler, so nothing outlives the
+     * bind. Cancelling matters: a handler whose heartbeat has not started yet would otherwise
+     * stay parked in `awaitCancellation()` on its closed transport, holding its socket.
+     */
     suspend fun closeAll() {
-        for ((id, transport) in transports) {
-            if (transports.remove(id, transport)) transport.closeQuietly()
+        for ((id, connection) in connections) {
+            if (connections.remove(id, connection)) {
+                connection.handler?.cancel()
+                connection.transport.closeQuietly()
+            }
         }
     }
 
     /**
      * NonCancellable because every caller runs on a job that is already cancelled (a handler
-     * whose peer vanished, an engine stopping). Failures are logged, not thrown: the map entry
-     * is already gone, and a bad transport must not mask the handler's own exception.
+     * whose peer vanished, an engine stopping). Bounded by [CLOSE_TIMEOUT] because close()
+     * flushes the stream, and a client that is alive but not reading (a suspended process with
+     * a full TCP window) would otherwise hold it, and the manager's lock in stop(), forever.
+     * Failures are logged, not thrown: the map entry is already gone, and a bad transport must
+     * not mask the handler's own exception.
      */
     private suspend fun SseServerTransport.closeQuietly() {
         try {
-            withContext(NonCancellable) { close() }
+            val closed = withContext(NonCancellable) { withTimeoutOrNull(CLOSE_TIMEOUT) { close() } }
+            if (closed == null) log.warn("Timed out closing SSE MCP transport (session {})", sessionId)
         } catch (e: Throwable) {
             log.warn("Failed to close SSE MCP transport (session {}): {}", sessionId, e.message)
         }
@@ -120,6 +148,9 @@ internal class SseMcpSessions(
          * two periods. One short comment line per client per period is negligible.
          */
         val DEFAULT_HEARTBEAT_PERIOD: Duration = 15.seconds
+
+        /** Upper bound on closing one transport; see closeQuietly. */
+        val CLOSE_TIMEOUT: Duration = 2.seconds
     }
 }
 

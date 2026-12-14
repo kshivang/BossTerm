@@ -7,6 +7,7 @@ import io.ktor.server.engine.EmbeddedServer
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.routing.routing
 import io.ktor.server.sse.SSE
+import io.ktor.server.sse.sse
 import io.modelcontextprotocol.kotlin.sdk.server.Server
 import io.modelcontextprotocol.kotlin.sdk.server.ServerOptions
 import io.modelcontextprotocol.kotlin.sdk.types.Implementation
@@ -19,12 +20,15 @@ import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import kotlin.test.fail
+import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.milliseconds
 
 /**
@@ -203,6 +207,54 @@ class SseMcpSessionsTest {
         assertEquals(0, sessions.sessionCount)
         awaitTrue("server registry emptied") { server.sessions.isEmpty() }
         assertTrue(factoryCalls.get() >= 2)
+    }
+
+    @Test
+    fun `closeAll ends the connection without waiting for a heartbeat`() {
+        // A heartbeat far beyond the test's horizon: only closeAll itself can end the stream.
+        val slow = SseMcpSessions(heartbeatPeriod = 1.hours) { server }
+        val handlerDone = CountDownLatch(1)
+        val srv = embeddedServer(CIO, host = "127.0.0.1", port = 0) {
+            install(SSE)
+            // mountSseMcp's stream route, with the handler wrapped so the test can see it end.
+            routing {
+                sse {
+                    try {
+                        slow.serve(this)
+                    } finally {
+                        handlerDone.countDown()
+                    }
+                }
+            }
+        }
+        srv.start(wait = false)
+        engine = srv
+        val port = runBlocking { srv.engine.resolvedConnectors().first().port }
+        val socket = Socket("127.0.0.1", port).also { openSockets += it }
+        socket.soTimeout = 5_000
+        socket.getOutputStream().apply {
+            write("GET / HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nAccept: text/event-stream\r\n\r\n".toByteArray())
+            flush()
+        }
+        val reader = BufferedReader(InputStreamReader(socket.getInputStream()))
+        while (reader.readLine()?.contains(SseMcpSessions.SESSION_ID_PARAM) == false) Unit
+        awaitTrue("session registered") { slow.sessionCount == 1 }
+
+        runBlocking { slow.closeAll() }
+
+        // The response must actually finish: the stream reaches EOF instead of hanging open.
+        while (true) {
+            val line = try {
+                reader.readLine()
+            } catch (_: java.net.SocketTimeoutException) {
+                fail("stream still open after closeAll")
+            } ?: break
+            if (line == "0") break // last chunk of the chunked response
+        }
+        assertEquals(0, slow.sessionCount)
+        awaitTrue("server registry emptied") { server.sessions.isEmpty() }
+        // And the handler coroutine itself is gone, not parked on its closed transport.
+        assertTrue(handlerDone.await(5, TimeUnit.SECONDS), "SSE handler still running after closeAll")
     }
 
     private companion object {

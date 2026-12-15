@@ -19,6 +19,10 @@ closing the worker classloader. Share All Windows spans the entire pool; group/s
 shares remain restricted to their selected IDs. Sharing controls aggregate/deduplicate
 states from live attach clients.
 
-Attach protocol 5 adds stable open/split IDs, spawn options and open acknowledgments.
+Attach protocol 6 scopes requested session and group IDs to each hosted surface.
+The plugin keeps its local runner IDs. Mirrors use the IDs returned by the daemon
+for input, close, resize and sharing. A reconnect to the same worker preserves those
+IDs. When multiple surfaces have the same runner ID, use the terminal tab's own
+share action so the UI can identify the surface. Upgrade the worker and mirrors together.
 Negotiate the protocol before attaching; do not automatically replace a running worker
 with incompatible code and discard its sessions.

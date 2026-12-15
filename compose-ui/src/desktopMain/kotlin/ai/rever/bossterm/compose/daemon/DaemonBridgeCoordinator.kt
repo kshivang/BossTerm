@@ -164,11 +164,20 @@ object DaemonBridgeCoordinator {
 
     fun unregisterHosted(state: TabbedTerminalState) = HostedDaemonBridges.unregister(state)
 
-    /** Stable hosted tab ids are daemon group ids. */
+    // A runner ID is local to its controller. Never pick a surface by scanning tab IDs.
+    private fun bridgeFor(state: TabbedTerminalState?): DaemonSessionBridge? =
+        if (HostedDaemonBridges.contains(state)) HostedDaemonBridges.bridge(state)
+        else bridge.takeIf { state == null || state === activeState }
+
+    // Older window controls provide only a local ID. Ambiguity must never widen a share.
+    internal fun uniqueHostedGroup(tabId: String): String? =
+        HostedDaemonBridges.states().filter { state -> state.tabs.any { it.id == tabId } }
+            .singleOrNull()?.let { HostedDaemonBridges.bridge(it)?.groupIdForTab(tabId) }
+
     fun isHostedTab(tabId: String): Boolean = HostedDaemonBridges.states().any { it.tabs.any { tab -> tab.id == tabId } }
 
     fun openSession(cwd: String? = null, state: TabbedTerminalState? = null): Boolean =
-        (HostedDaemonBridges.bridge(state) ?: bridge)?.openSession(cwd) ?: false
+        bridgeFor(state)?.openSession(cwd) ?: false
 
     /** Ask the daemon to split [sessionId] (a daemon-hosted pane) — the GUI's "split pane" when in
      *  daemon mode. Fire-and-forget like [openSession]; the new pane arrives via the next
@@ -183,17 +192,19 @@ object DaemonBridgeCoordinator {
 
     fun isAttachedTo(state: TabbedTerminalState?): Boolean = HostedDaemonBridges.bridge(state)?.hasReceivedState == true || (state != null && activeState === state && bridge?.hasReceivedState == true)
 
-    fun groupIdForTab(tabId: String): String? = HostedDaemonBridges.bridges().firstNotNullOfOrNull { it.groupIdForTab(tabId) } ?: bridge?.groupIdForTab(tabId)
+    fun groupIdForTab(tabId: String, state: TabbedTerminalState? = null): String? =
+        bridgeFor(state)?.groupIdForTab(tabId)
 
     fun isDaemonSession(tab: TerminalTab): Boolean = HostedDaemonBridges.bridges().any { it.isDaemonSession(tab) } || bridge?.isDaemonSession(tab) == true
 
-    fun closeGroupForTab(tabId: String): Boolean = HostedDaemonBridges.bridges().firstOrNull { it.groupIdForTab(tabId) != null }?.closeGroupForTab(tabId) ?: bridge?.closeGroupForTab(tabId) ?: false
+    fun closeGroupForTab(tabId: String, state: TabbedTerminalState? = null): Boolean =
+        bridgeFor(state)?.closeGroupForTab(tabId) ?: false
 
-    fun closeTab(tabId: String): Boolean = HostedDaemonBridges.bridges().firstOrNull { it.groupIdForTab(tabId) != null || it.ownsSession(tabId) }?.closeTab(tabId) ?: bridge?.closeTab(tabId) ?: false
+    fun closeTab(tabId: String, state: TabbedTerminalState? = null): Boolean =
+        bridgeFor(state)?.closeTab(tabId) ?: false
 
     fun startShare(state: TabbedTerminalState?, scope: String, groupId: String?) {
-        HostedDaemonBridges.bridge(state)?.startShare(scope, groupId)
-            ?: DaemonShareClient.startShare(scope, groupId = groupId)
+        bridgeFor(state)?.startShare(DaemonAttachProtocol.Client.StartShare(scope, groupId = groupId))
     }
 
     val isAttached: Boolean get() = bridge != null || HostedDaemonBridges.bridges().isNotEmpty()

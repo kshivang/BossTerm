@@ -384,10 +384,11 @@ class DaemonAttachServer(
                             orientation = if (msg.orientation == "h") SplitOrientation.HORIZONTAL else SplitOrientation.VERTICAL,
                             cwd = msg.cwd, ratio = msg.ratio, requestedId = msg.id, initialCommand = msg.initialCommand,
                         )
-                        msg.id?.let {
-                            send(DaemonAttachProtocol.Server.Opened(it))
+                        msg.id?.let { localId ->
+                            val pane = host.sessionIdFor(localId)
+                            send(DaemonAttachProtocol.Server.Opened(pane))
                             resync()
-                            if (id == null || host.get(it) == null) send(DaemonAttachProtocol.Server.Closed(it))
+                            if (id == null || host.get(pane) == null) send(DaemonAttachProtocol.Server.Closed(pane))
                         }
                     }
                     is DaemonAttachProtocol.Client.ClosePane -> host.closeGroupedSession(msg.sessionId)
@@ -395,7 +396,16 @@ class DaemonAttachServer(
                     is DaemonAttachProtocol.Client.UpdateSplitRatio -> host.updateSplitRatio(msg.groupId, msg.splitId, msg.ratio)
                     // Phase 2 share management — delegate to the daemon's public-share server (no-op
                     // if sharing is disabled). startShare is non-blocking; results arrive via ShareState.
-                    is DaemonAttachProtocol.Client.StartShare -> shareServer?.startShare(msg.scope, msg.sessionId, msg.remoteMode, msg.groupId)
+                    is DaemonAttachProtocol.Client.StartShare -> {
+                        // Only ALL may span hosts. Check scoped targets on this attach endpoint
+                        // before handing them to the pool-wide sharing server.
+                        val local = when (msg.scope) {
+                            DaemonAttachProtocol.ShareScopeKind.SESSION -> msg.sessionId?.let(host::get) != null
+                            DaemonAttachProtocol.ShareScopeKind.GROUP -> host.listGroups().any { it.groupId == msg.groupId }
+                            else -> msg.scope == DaemonAttachProtocol.ShareScopeKind.ALL
+                        }
+                        if (local) shareServer?.startShare(msg.scope, msg.sessionId, msg.remoteMode, msg.groupId)
+                    }
                     is DaemonAttachProtocol.Client.StopShare -> shareServer?.stopShare(msg.token)
                     is DaemonAttachProtocol.Client.SetShareRemoteMode -> shareServer?.setRemoteMode(msg.token, msg.mode)
                     is DaemonAttachProtocol.Client.SetShareName -> shareServer?.setName(msg.token, msg.name)

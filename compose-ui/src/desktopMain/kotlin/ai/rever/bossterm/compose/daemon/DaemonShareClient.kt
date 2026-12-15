@@ -72,8 +72,19 @@ object DaemonShareClient {
         s.send(message)
     }
 
-    fun startShare(scope: String, sessionId: String? = null, remoteMode: String? = null, groupId: String? = null) =
-        send(DaemonAttachProtocol.Client.StartShare(scope, sessionId, remoteMode, groupId))
+    fun startShare(scope: String, sessionId: String? = null, remoteMode: String? = null, groupId: String? = null) {
+        val request = DaemonAttachProtocol.Client.StartShare(scope, sessionId, remoteMode, groupId)
+        val bridges = HostedDaemonBridges.bridges()
+        if (bridges.isNotEmpty() && scope != DaemonAttachProtocol.ShareScopeKind.ALL) {
+            bridges.singleOrNull {
+                when (scope) {
+                    DaemonAttachProtocol.ShareScopeKind.GROUP -> groupId != null && it.ownsGroup(groupId)
+                    DaemonAttachProtocol.ShareScopeKind.SESSION -> sessionId != null && it.ownsSession(sessionId)
+                    else -> false
+                }
+            }?.startShare(request)
+        } else send(request)
+    }
 
     fun stopShare(token: String) = send(DaemonAttachProtocol.Client.StopShare(token), token)
 

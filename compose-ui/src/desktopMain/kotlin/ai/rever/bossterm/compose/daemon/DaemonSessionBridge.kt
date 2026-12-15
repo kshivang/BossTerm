@@ -81,9 +81,14 @@ class DaemonSessionBridge(
     private val pendingSplits = ConcurrentHashMap<String, DaemonAttachProtocol.Client.SplitPane>()
     private val pendingOpens = ConcurrentHashMap<String, DaemonAttachProtocol.Client.Open>()
     private val exitCallbacks = ConcurrentHashMap<String, () -> Unit>()
+    // Only the UI uses local tab IDs. Transport, replay, sharing and PTY routing
+    // keep the surface prefix even when two windows launch the same runner.
+    private val sessionPrefix = if (hosted) hostedSessionPrefix(secret) else ""
+
     private val hostedFactory: (ai.rever.bossterm.compose.tabs.TerminalLaunchRequest) -> TerminalTab = { launch ->
-        val id = launch.tabId ?: java.util.UUID.randomUUID().toString()
-        require(controller.tabs.none { it.id == id }) { "Duplicate terminal ID: $id" }
+        val localId = launch.tabId ?: java.util.UUID.randomUUID().toString()
+        require(controller.tabs.none { it.id == localId }) { "Duplicate terminal ID: $localId" }
+        val id = sessionPrefix + localId
         val tab = tabs.getOrPut(id) { createLeafMirror(id) }
         launch.onProcessExit?.let { exitCallbacks[id] = it }
         launch.onInitialCommandComplete?.let { callback ->
@@ -100,7 +105,7 @@ class DaemonSessionBridge(
             tab.terminal.addCommandStateListener(listener)
             tab.commandStateListeners.add(listener)
         }
-        pendingOpens[id] = DaemonAttachProtocol.Client.Open(cwd = launch.workingDir, id = id,
+        pendingOpens[id] = DaemonAttachProtocol.Client.Open(cwd = launch.workingDir, id = localId,
             command = launch.command, arguments = launch.arguments, initialCommand = launch.initialCommand,
             requestId = java.util.UUID.randomUUID().toString())
         val selected = controller.activeTabIndex
@@ -200,9 +205,10 @@ class DaemonSessionBridge(
 
     internal fun createHostedPane(anchor: String, orientation: String, cwd: String?, ratio: Float, command: String?): TerminalTab {
         check(hosted && ownsSession(anchor))
-        val id = java.util.UUID.randomUUID().toString()
+        val localId = java.util.UUID.randomUUID().toString()
+        val id = sessionPrefix + localId
         val tab = tabs.getOrPut(id) { createLeafMirror(id) }
-        pendingSplits[id] = DaemonAttachProtocol.Client.SplitPane(anchor, orientation, cwd, ratio, id, command)
+        pendingSplits[id] = DaemonAttachProtocol.Client.SplitPane(anchor, orientation, cwd, ratio, localId, command)
         send(pendingSplits.getValue(id))
         return tab
     }
@@ -427,7 +433,7 @@ class DaemonSessionBridge(
                 val container = if (useLeaf) tabs.getValue(ids.single()) else {
                     old?.takeIf { it.remotePaneId == null }
                         ?: controller.createRemoteSession(title = tabs.getValue(ids.first()).title.value,
-                            feedsStream = false, tabId = if (hosted) group.groupId else null)
+                            feedsStream = false, tabId = if (hosted) group.groupId.removePrefix(sessionPrefix) else null)
                 }
                 if (useLeaf) {
                     splitStates.remove(container.id)
@@ -498,7 +504,9 @@ class DaemonSessionBridge(
 
     fun ownsSession(id: String): Boolean = tabs.containsKey(id)
 
-    fun startShare(scope: String, groupId: String?) { send(DaemonAttachProtocol.Client.StartShare(scope = scope, groupId = groupId)) }
+    internal fun ownsGroup(id: String): Boolean = groupTabs.containsKey(id)
+
+    internal fun startShare(request: DaemonAttachProtocol.Client.StartShare) { send(request) }
 
     /** Closing a GUI tab owns either a whole group or one ungrouped daemon session. */
     fun closeTab(tabId: String): Boolean {
@@ -523,7 +531,7 @@ class DaemonSessionBridge(
         controller.createRemoteSession(
             title = "",
             remotePaneId = sessionId,
-            tabId = if (hosted) sessionId else null,
+            tabId = if (hosted) sessionId.removePrefix(sessionPrefix) else null,
             onUserInput = { data -> send(DaemonAttachProtocol.Client.Input(sessionId, data)) },
         ).also { it.onRemoteFit = { cols, rows -> sendResizeSampled(sessionId, cols, rows) } }
 

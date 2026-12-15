@@ -19,11 +19,11 @@ internal class HostedSessionDirectory : ShareSessionDirectory {
 
     fun add(host: SessionHost) { hosts.add(host); host.addChangeListener(changed); changed() }
     fun remove(host: SessionHost) { host.removeChangeListener(changed); hosts.remove(host); changed() }
-    override fun ownerOf(id: String) = hosts.firstOrNull { it.get(id) != null }
+    override fun ownerOf(id: String) = hosts.singleOrNull { it.get(id) != null }
     override fun get(id: String) = ownerOf(id)?.get(id)
     override fun list() = hosts.flatMap { it.list() }
     override fun listGroups() = hosts.flatMap { it.listGroups() }
-    override fun closeSession(id: String) { hosts.firstOrNull { it.get(id) != null }?.closeSession(id) }
+    override fun closeSession(id: String) { ownerOf(id)?.closeSession(id) }
     override fun openSharedSession() = checkNotNull(hosts.firstOrNull()) { "No terminal surfaces" }.openSession()
     override fun addChangeListener(listener: () -> Unit) { listeners.add(listener) }
     override fun removeChangeListener(listener: () -> Unit) { listeners.remove(listener) }

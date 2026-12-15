@@ -780,7 +780,7 @@ class TabbedTerminalState(
 
         val hosted = ai.rever.bossterm.compose.daemon.DaemonBridgeCoordinator.hostedBridge(this)
         if (hosted != null) {
-            val anchor = splitState.getFocusedSession()?.id ?: return null
+            val anchor = (splitState.getFocusedSession() as? TerminalTab)?.remotePaneId ?: return null
             val newPaneRatio = (ratio ?: settings.splitDefaultRatio).coerceIn(0.05f, 0.95f)
             val session = hosted.createHostedPane(anchor, if (orientation == SplitOrientation.HORIZONTAL) "h" else "v",
                 workingDir, 1f - newPaneRatio, initialCommand)
@@ -847,10 +847,9 @@ class TabbedTerminalState(
             }
             return false
         }
-        if (ai.rever.bossterm.compose.daemon.DaemonBridgeCoordinator.hostedBridge(this) != null) {
-            return splitState.getFocusedSession()?.id?.let {
-                ai.rever.bossterm.compose.daemon.DaemonBridgeCoordinator.closePane(it)
-            } ?: false
+        ai.rever.bossterm.compose.daemon.DaemonBridgeCoordinator.hostedBridge(this)?.let { hosted ->
+            val pane = splitState.getFocusedSession() as? TerminalTab ?: return false
+            return pane.remotePaneId?.let(hosted::closePane) ?: false
         }
         return splitState.closeFocusedPane()
     }

@@ -38,7 +38,9 @@ object DaemonAttachProtocol {
     // a v2 client would ignore binary frames entirely and render nothing, so reject at connect.
     // v4 adds atomic CloseGroup and group-scoped share management.
     // v5 adds stable request IDs, spawn options and acknowledgements for embedded clients.
-    const val PROTOCOL_VERSION = 5
+    // v6 distinguishes local runner IDs from surface-scoped session and group IDs.
+    // A v5 mirror would miss the prefixed Opened acknowledgement and retain a stale tab.
+    const val PROTOCOL_VERSION = 6
 
     /** Header carrying the daemon control secret on the attach WS handshake (not a ?query= param, so
      *  it doesn't leak into request-line logs / proxies). Shared by the GUI client and the daemon. */

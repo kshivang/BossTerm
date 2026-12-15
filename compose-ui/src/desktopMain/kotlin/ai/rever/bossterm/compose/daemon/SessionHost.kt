@@ -20,6 +20,7 @@ class SessionHost(
     private val colorSettingsProvider: () -> TerminalSettings = { settings },
     private val settingsProvider: () -> TerminalSettings = { settings },
     private val platformServices: PlatformServices = getPlatformServices(),
+    private val sessionPrefix: String = "",
     private val environmentProvider: () -> Map<String, String> = { emptyMap() },
 ) : ShareSessionDirectory {
     private val log = LoggerFactory.getLogger(SessionHost::class.java)
@@ -148,6 +149,8 @@ class SessionHost(
      *  "group" uniformly. Returns (sessionId, groupId). */
     fun defaultInitialCommand(): String? = settingsProvider().initialCommand
 
+    internal fun sessionIdFor(localId: String): String = sessionPrefix + localId
+
     private val requestedWindows = mutableMapOf<String, Pair<String, String>>()
 
     @Synchronized
@@ -166,10 +169,11 @@ class SessionHost(
         requestKey?.let { requestedWindows[it]?.let { result -> return result } }
         requestedId?.let { id ->
             require(id.matches(Regex("[A-Za-z0-9_.:-]{1,160}"))) { "Invalid requested session ID" }
-            require(!sessions.containsKey(id)) { "Session ID is already in use" }
+            require(!sessions.containsKey(sessionIdFor(id))) { "Session ID is already in use" }
         }
-        val sessionId = openSessionInternal(cwd, command, arguments, cols, rows, initialCommand, notify = false, requestedId = requestedId)
-        val groupId = requestedId ?: java.util.UUID.randomUUID().toString()
+        val wireId = requestedId?.let(::sessionIdFor)
+        val sessionId = openSessionInternal(cwd, command, arguments, cols, rows, initialCommand, notify = false, requestedId = wireId)
+        val groupId = wireId ?: java.util.UUID.randomUUID().toString()
         synchronized(groupLock) {
             if (sessions.containsKey(sessionId)) {
                 groups[groupId] = GroupNode.Pane(sessionId = sessionId)
@@ -199,8 +203,8 @@ class SessionHost(
     ): String? {
         requestedId?.let { id ->
             require(id.matches(Regex("[A-Za-z0-9_.:-]{1,160}")))
-            if (id in requestedSplits) return id
-            require(!sessions.containsKey(id)) { "Session ID is already in use" }
+            if (id in requestedSplits) return sessionIdFor(id)
+            require(!sessions.containsKey(sessionIdFor(id))) { "Session ID is already in use" }
         }
         val groupId = synchronized(groupLock) { sessionToGroup[sessionId] } ?: return null
         if (sessions[sessionId] == null) {
@@ -217,7 +221,7 @@ class SessionHost(
         // run while holding the tree lock (would block every other group mutation/resync for the
         // duration of the spawn).
         val newSessionId = openSessionInternal(cwd = inheritedCwd, initialCommand = initialCommand,
-            requestedId = requestedId, notify = false)
+            requestedId = requestedId?.let(::sessionIdFor), notify = false)
         requestedId?.let { requestedSplits.add(it) }
 
         // Graft into the tree under groupLock, re-validating the target pane is still there — it

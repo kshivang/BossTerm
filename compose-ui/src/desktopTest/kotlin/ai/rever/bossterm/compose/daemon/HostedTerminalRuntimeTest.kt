@@ -14,6 +14,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
+import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CoroutineScope
@@ -162,17 +163,42 @@ class HostedTerminalRuntimeTest {
         try {
             directory.add(first.host)
             directory.add(second.host)
-            val a = first.host.openWindow(command = "/bin/cat", arguments = emptyList()).first
-            val b = second.host.openWindow(command = "/bin/cat", arguments = emptyList()).first
+            val a = first.host.openWindow(command = "/bin/cat", requestedId = "runner").first
+            val b = second.host.openWindow(command = "/bin/cat", requestedId = "runner").first
             assertEquals(setOf(a, b), directory.list().map { it.id }.toSet())
             assertEquals(2, directory.listGroups().size)
             val executor = ai.rever.bossterm.compose.voice.DaemonVoiceToolExecutor(directory, { setOf(a, b) }, { a })
             val snapshot = executor.contextSnapshot(a)
             assertTrue(a in snapshot)
             assertTrue(b in snapshot)
+            val scoped = ai.rever.bossterm.compose.voice.DaemonVoiceToolExecutor(directory, { setOf(b) }, { b })
+            assertFalse(a in scoped.contextSnapshot(b))
             directory.remove(first.host)
             assertEquals(listOf(b), directory.list().map { it.id })
         } finally { first.close(); second.close() }
+    }
+
+    @Test
+    fun `same split ID in different runtimes resolves to distinct shared panes on replay`() {
+        if (ShellCustomizationUtils.isWindows()) return
+        val directory = HostedSessionDirectory()
+        val runtimes = List(2) { HostedTerminalRuntime({ emptyMap() }, null, directory) }
+        try {
+            val panes = runtimes.map { runtime ->
+                val host = runtime.host
+                val (runner, group) = host.openWindow(command = "/bin/cat", requestedId = "runner")
+                val pane = checkNotNull(host.splitPane(runner, SplitOrientation.VERTICAL, requestedId = "pane"))
+                assertEquals(pane, host.splitPane(runner, SplitOrientation.VERTICAL, requestedId = "pane"))
+                assertEquals(setOf(runner, pane), host.sessionsInGroup(group).toSet())
+                assertSame(host, directory.ownerOf(pane))
+                pane
+            }
+            assertNotEquals(panes[0], panes[1])
+            assertEquals(4, directory.list().map { it.id }.distinct().size)
+            directory.closeSession(panes[1])
+            assertSame(runtimes[0].host, directory.ownerOf(panes[0]))
+            assertNull(directory.get(panes[1]))
+        } finally { runtimes.forEach { it.close() } }
     }
 
     private fun decodeFrame(frame: io.ktor.websocket.Frame): DaemonAttachProtocol.Server? = when (frame) {
@@ -193,9 +219,9 @@ class HostedTerminalRuntimeTest {
             val second = controller.createTab(tabId = "two", command = "/bin/sh", arguments = listOf("-c", "echo hello"), activate = false)
             assertEquals("one", first.id)
             assertEquals("two", second.id)
-            assertEquals("two", second.remotePaneId)
+            assertEquals(hostedSessionPrefix("test") + "two", second.remotePaneId)
             assertSame(first, controller.activeTab)
-            assertTrue(bridge.ownsSession("two"))
+            assertTrue(bridge.ownsSession(checkNotNull(second.remotePaneId)))
             bridge.dispatch(DaemonAttachProtocol.Server.SessionList(emptyList()))
             bridge.dispatch(DaemonAttachProtocol.Server.GroupList(emptyList()))
             assertEquals(2, controller.tabs.size, "stale state must retain unacknowledged opens")

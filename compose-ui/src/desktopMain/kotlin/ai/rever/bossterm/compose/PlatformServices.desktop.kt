@@ -167,6 +167,7 @@ class DesktopProcessService(
          * Prevents race conditions where read() is blocked when streams are closed.
          */
         private val isShuttingDown = java.util.concurrent.atomic.AtomicBoolean(false)
+        private val resizeLifecycleLock = Any()
 
         private companion object {
             /** 20 ms: far longer than a parse step, far shorter than a human notices. */
@@ -311,8 +312,11 @@ class DesktopProcessService(
         @Volatile private var knownDead: Boolean = false
 
         override suspend fun kill() {
-            // Signal shutdown to prevent race conditions with read()
-            isShuttingDown.set(true)
+            // A resize must finish before either stream can close its native PTY descriptor.
+            // Claim teardown once; repeated callers must not repeat stream closure or destruction.
+            synchronized(resizeLifecycleLock) {
+                if (!isShuttingDown.compareAndSet(false, true)) return
+            }
 
             try {
                 // Close streams first to signal EOF to the process
@@ -343,7 +347,10 @@ class DesktopProcessService(
         }
 
         override suspend fun resize(columns: Int, rows: Int) {
-            process.setWinSize(com.pty4j.WinSize(columns, rows))
+            synchronized(resizeLifecycleLock) {
+                if (isShuttingDown.get()) return
+                process.setWinSize(com.pty4j.WinSize(columns, rows))
+            }
         }
 
         override fun getExitCode(): Int? = if (process.isAlive) null else process.exitValue()

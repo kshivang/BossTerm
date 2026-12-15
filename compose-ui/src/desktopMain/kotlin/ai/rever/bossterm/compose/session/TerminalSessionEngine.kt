@@ -277,34 +277,52 @@ class TerminalSessionEngine(
                     connected.complete(false)
                     return@launch
                 }
-                updateState(State.Connected)
-                terminal.setTerminalOutput(PtyTerminalOutput())
-                onConnected(h, effectiveCommand, effectiveArguments)
-                // Sync the PTY winsize to the current grid: a resize that arrived before the handle
-                // existed was a no-op on the PTY (only the model grew), so a full-screen app would
-                // otherwise see the wrong winsize until the next resize. Default to the initial grid.
-                (lastResize ?: (initCols to initRows)).let { (c, r) -> runCatching { h.resize(c, r) } }
-                connected.complete(true)
-                initialCommand?.takeIf { it.isNotBlank() }?.let { command ->
-                    launch {
-                        val ready = withTimeoutOrNull(settings.initialCommandDelayMs.toLong().coerceAtLeast(0)) {
-                            initialPrompt.await()
-                        }
-                        if (ready != null) delay(50)
-                        onInitialCommandComplete?.let { callback ->
-                            val listener = object : CommandStateListener {
-                                private var commandStarted = false
-                                override fun onCommandStarted() { commandStarted = true }
-                                override fun onCommandFinished(exitCode: Int) {
-                                    if (!commandStarted) return
-                                    try { runCatching { callback(exitCode == 0, exitCode) } }
-                                    finally { terminal.removeCommandStateListener(this) }
-                                }
+                // Validate sizing before publishing readiness or releasing buffered input. A live
+                // child and an open descriptor do not prove that the descriptor is a usable PTY.
+                // Do not respawn on failure: even a shell's startup files can have side effects.
+                val acceptsInput = try {
+                    (lastResize ?: (initCols to initRows)).let { (c, r) -> h.resize(c, r) }
+                    true
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (h.isAlive()) throw e
+                    // A short command can exit before sizing. Preserve its buffered output, but
+                    // never publish readiness or deliver queued commands to the exited process.
+                    false
+                }
+                if (closed) return@launch
+                if (acceptsInput) {
+                    updateState(State.Connected)
+                    if (closed) return@launch
+                    terminal.setTerminalOutput(PtyTerminalOutput())
+                    // Host callbacks may dispose a session; never run them under its lifecycle monitor.
+                    onConnected(h, effectiveCommand, effectiveArguments)
+                    if (closed) return@launch
+                    connected.complete(true)
+                    initialCommand?.takeIf { it.isNotBlank() }?.let { command ->
+                        launch {
+                            val ready = withTimeoutOrNull(settings.initialCommandDelayMs.toLong().coerceAtLeast(0)) {
+                                initialPrompt.await()
                             }
-                            terminal.addCommandStateListener(listener)
+                            if (ready != null) delay(50)
+                            onInitialCommandComplete?.let { callback ->
+                                val listener = object : CommandStateListener {
+                                    private var commandStarted = false
+                                    override fun onCommandStarted() { commandStarted = true }
+                                    override fun onCommandFinished(exitCode: Int) {
+                                        if (!commandStarted) return
+                                        try { runCatching { callback(exitCode == 0, exitCode) } }
+                                        finally { terminal.removeCommandStateListener(this) }
+                                    }
+                                }
+                                terminal.addCommandStateListener(listener)
+                            }
+                            writeInput(submitLine(command))
                         }
-                        writeInput(submitLine(command))
                     }
+                } else {
+                    connected.complete(false)
                 }
 
                 // Emulator processing loop — drains the data stream into the terminal model.
@@ -668,7 +686,8 @@ class TerminalSessionEngine(
                     throw e
                 } catch (e: Exception) {
                     if (!closed) {
-                        updateState(State.Error("Terminal input failed: ${e.message}", e))
+                        val operation = if (op is WriteOp.Resize) "resize" else "input"
+                        updateState(State.Error("Terminal $operation failed: ${e.message}", e))
                         close()
                     }
                 } finally {

@@ -1,7 +1,13 @@
 package ai.rever.bossterm.compose.daemon
 
 import ai.rever.bossterm.compose.settings.TerminalSettings
+import ai.rever.bossterm.compose.TabbedTerminalState
 import ai.rever.bossterm.compose.PlatformServices
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.withContext
 import ai.rever.bossterm.compose.getPlatformServices
 import ai.rever.bossterm.compose.share.ClientMessage
 import ai.rever.bossterm.compose.share.ServerMessage
@@ -98,6 +104,68 @@ class DaemonShareLifecycleTest {
         server.stop()
         assertNull(server.startShare(DaemonAttachProtocol.ShareScopeKind.ALL))
         assertTrue(server.state.value.shares.isEmpty())
+    }
+
+    @Test
+    fun `same runner in two hosted surfaces keeps input sharing and close isolated`() {
+        if (ShellCustomizationUtils.isWindows()) return
+        withSettingsDir {
+            val directory = HostedSessionDirectory()
+            val server = DaemonShareServer(directory, { settings })
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+            val runtimes = List(2) { HostedTerminalRuntime({ emptyMap() }, server, directory) }
+            val states = List(2) { TabbedTerminalState(parentScope = scope) }
+            try {
+                val endpoints = runtimes.map { it.start() }
+                runBlocking {
+                    withContext(Dispatchers.Main) {
+                        states.forEachIndexed { index, state ->
+                            state.initialize(settings, {}, { true }, parentScope = scope)
+                            val endpoint = endpoints[index]
+                            DaemonBridgeCoordinator.registerHosted(state, scope, endpoint.port, endpoint.token)
+                            DaemonBridgeCoordinator.initializeHosted(state)
+                            state.tabController!!.createTab(tabId = "runner", command = "/bin/cat")
+                        }
+                        awaitCondition { states.all { DaemonBridgeCoordinator.groupIdForTab("runner", it) != null } }
+                        val ids = states.map { state ->
+                            val tab = assertNotNull(state.getTabById("runner"))
+                            val id = assertNotNull(tab.remotePaneId)
+                            assertEquals(id, DaemonBridgeCoordinator.groupIdForTab("runner", state))
+                            id
+                        }
+                        assertNull(DaemonBridgeCoordinator.uniqueHostedGroup("runner"))
+                        assertEquals(2, ids.distinct().size)
+                        assertEquals(ids.toSet(), directory.list().map { it.id }.toSet())
+                        ids.forEachIndexed { index, id ->
+                            assertEquals(runtimes[index].host, directory.ownerOf(id))
+                            assertNull(runtimes[1 - index].host.get(id))
+                        }
+                        val target = assertNotNull(directory.get(ids[1]))
+                        awaitCondition { target.processHandle != null }
+                        val output = StringBuffer()
+                        target.addRawOutputListener { output.append(it) }
+                        states[1].getTabById("runner")!!.writeUserInput("only-second\n")
+                        awaitCondition { "only-second" in output.toString() }
+
+                        val group = DaemonAttachProtocol.ShareScopeKind.GROUP
+                        DaemonBridgeCoordinator.startShare(states[1], group, ids[0])
+                        DaemonShareClient.startShare(group, groupId = ids[1])
+                        awaitCondition { server.state.value.shares.any { it.groupId == ids[1] } }
+                        assertEquals(ids[1], server.state.value.shares.single().groupId)
+                        assertTrue(DaemonBridgeCoordinator.closeTab("runner", states[1]))
+                        awaitCondition { directory.get(ids[1]) == null && server.state.value.shares.isEmpty() }
+                        assertNotNull(directory.get(ids[0]))
+                        awaitCondition { DaemonBridgeCoordinator.uniqueHostedGroup("runner") == ids[0] }
+                    }
+                }
+            } finally {
+                javax.swing.SwingUtilities.invokeAndWait { states.forEach { it.dispose() } }
+                HostedDaemonBridges.shutdownForUnload()
+                scope.cancel()
+                runtimes.forEach { it.close() }
+                server.stop()
+            }
+        }
     }
 
     @Test

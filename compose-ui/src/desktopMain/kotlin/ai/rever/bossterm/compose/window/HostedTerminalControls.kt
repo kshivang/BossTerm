@@ -33,6 +33,8 @@ fun HostedTerminalControls(
     val settings by SettingsManager.instance.settings.collectAsState()
     val port by McpTerminalRegistry.runningPort.collectAsState()
     val shared by SessionShareManager.sharedTabIds.collectAsState()
+    val daemonShares by ai.rever.bossterm.compose.daemon.DaemonShareClient.state.collectAsState()
+    var daemonShareGroup by remember { mutableStateOf<String?>(null) }
     val pending by SessionShareManager.pendingRequests.collectAsState()
     val remoteUrl by SessionShareManager.remoteUrlFlow.collectAsState()
     val remoteCalls by RemoteVoiceCalls.active.collectAsState()
@@ -62,6 +64,7 @@ fun HostedTerminalControls(
     var shareInfo by remember { mutableStateOf<SessionShareManager.ShareInfo?>(null) }
     var shareTick by remember { mutableIntStateOf(0) }
     var shareUnavailable by remember { mutableStateOf(false) }
+    var missingHostedGroup by remember { mutableStateOf(false) }
     val sharing = remember { HostedShareController() }
     var attaching by remember { mutableStateOf(false) }
     var attachStatus by remember { mutableStateOf<AttachStatus?>(null) }
@@ -105,11 +108,15 @@ fun HostedTerminalControls(
                         onTurnOnRequest = { SettingsManager.instance.updateSetting { copy(mcpEnabled = true) } },
                     ))
                 },
-                showSharing = true, sharingCount = shared.size, remoteCalls = remoteCalls,
+                showSharing = true, sharingCount = shared.size + daemonShares.shares.size, remoteCalls = remoteCalls,
                 onSharingClick = {
                     val id = activeTabId()
-                    val existing = sharing.existing(id)
-                    if (existing != null) {
+                    val daemon = id?.let(ai.rever.bossterm.compose.daemon.DaemonBridgeCoordinator::isHostedTab) == true
+                    val existing = if (daemon) null else sharing.existing(id)
+                    if (daemon) {
+                        daemonShareGroup = id?.let(ai.rever.bossterm.compose.daemon.DaemonBridgeCoordinator::uniqueHostedGroup)
+                        missingHostedGroup = daemonShareGroup == null
+                    } else if (existing != null) {
                         shareInfo = existing
                         shareTick++
                     } else {
@@ -141,6 +148,24 @@ fun HostedTerminalControls(
             )
         }
     }
+    daemonShareGroup?.let { groupId ->
+        ai.rever.bossterm.compose.daemon.DaemonShareWindow(
+            focusedSessionId = null, focusedGroupId = groupId,
+            onDismiss = { daemonShareGroup = null }, callLabel = callLabel,
+        )
+    }
+    if (missingHostedGroup) GlassAlertDialog3(
+        onDismissRequest = { missingHostedGroup = false },
+        title = { androidx.compose.material3.Text("Choose a terminal to share") },
+        text = { androidx.compose.material3.Text(
+            "The window controls couldn’t identify a single terminal. Start sharing from the terminal tab you want to share."
+        ) },
+        confirmButton = {
+            androidx.compose.material3.TextButton(onClick = { missingHostedGroup = false }) {
+                androidx.compose.material3.Text("Close")
+            }
+        },
+    )
     if (shareUnavailable) GlassAlertDialog3(
         onDismissRequest = { shareUnavailable = false },
         title = { androidx.compose.material3.Text("Unable to share this terminal") },

@@ -341,12 +341,16 @@ fun TabbedTerminal(
             onLastTabClosed = onExit,
             isWindowFocused = isWindowFocused,
             onTabClose = { tabId ->
-                if (daemonMode) ai.rever.bossterm.compose.daemon.DaemonBridgeCoordinator.closeTab(tabId)
+                if (daemonMode) ai.rever.bossterm.compose.daemon.DaemonBridgeCoordinator.closeTab(tabId, state)
                 onTabClose?.invoke(tabId)
             },
             platformServices = platformServices,
             parentScope = parentScope
         )
+    }
+
+    if (state != null && daemonMode) {
+        ai.rever.bossterm.compose.daemon.DaemonBridgeCoordinator.initializeHosted(state)
     }
 
     // Use external state's tabController if provided, otherwise create internal one
@@ -356,7 +360,7 @@ fun TabbedTerminal(
             onLastTabClosed = onExit,
             isWindowFocused = isWindowFocused,
             onTabClose = { tabId ->
-                if (daemonMode) ai.rever.bossterm.compose.daemon.DaemonBridgeCoordinator.closeTab(tabId)
+                if (daemonMode) ai.rever.bossterm.compose.daemon.DaemonBridgeCoordinator.closeTab(tabId, state)
                 onTabClose?.invoke(tabId)
             },
             platformServices = platformServices,
@@ -469,7 +473,7 @@ fun TabbedTerminal(
         // mid-reconnect — isAttached stays true while the bridge reconnects), fall back to a local tab
         // so Ctrl+T isn't a silent no-op.
         if (daemonMode && ai.rever.bossterm.compose.daemon.DaemonBridgeCoordinator.isAttachedTo(state) &&
-            ai.rever.bossterm.compose.daemon.DaemonBridgeCoordinator.openSession()) {
+            ai.rever.bossterm.compose.daemon.DaemonBridgeCoordinator.openSession(state = state)) {
             // enqueued — the daemon creates the session and the bridge renders it as a mirror tab.
         } else {
             tabController.createTab(initialCommand = settings.initialCommand.ifEmpty { null })
@@ -1202,7 +1206,7 @@ fun TabbedTerminal(
     // Start (or reopen) a share for a tab. TAB = this tab + its splits; WINDOW = all tabs.
     // First use auto-enables the feature; the server binds on demand.
     fun startShare(tabId: String, scope: ai.rever.bossterm.compose.share.ShareScope) {
-        val daemonGroupId = if (daemonMode) ai.rever.bossterm.compose.daemon.DaemonBridgeCoordinator.groupIdForTab(tabId) else null
+        val daemonGroupId = if (daemonMode) ai.rever.bossterm.compose.daemon.DaemonBridgeCoordinator.groupIdForTab(tabId, state) else null
         if (daemonGroupId != null && ai.rever.bossterm.compose.daemon.DaemonBridgeCoordinator.isAttachedTo(state)) {
             // A tab share follows the daemon group's live leaves, including later splits.
             val groupId = if (scope == ai.rever.bossterm.compose.share.ShareScope.TAB) daemonGroupId else null
@@ -1213,7 +1217,7 @@ fun TabbedTerminal(
             if (!settings.sessionSharingEnabled) {
                 SettingsManager.instance.updateSetting { copy(sessionSharingEnabled = true) }
             }
-            ai.rever.bossterm.compose.daemon.DaemonShareClient.startShare(kind, groupId = groupId)
+            ai.rever.bossterm.compose.daemon.DaemonBridgeCoordinator.startShare(state, kind, groupId)
             daemonShareGroupId = daemonGroupId
             daemonShareScope = kind
             daemonShareOpen = true
@@ -1402,7 +1406,7 @@ fun TabbedTerminal(
                 if (daemonMode && daemonShareState.shares.isNotEmpty()) {
                     // Daemon-hosted share active → reopen the daemon share dialog.
                     daemonShareOpen = true
-                    daemonShareGroupId = tabController.activeTab?.let { ai.rever.bossterm.compose.daemon.DaemonBridgeCoordinator.groupIdForTab(it.id) }
+                    daemonShareGroupId = tabController.activeTab?.let { ai.rever.bossterm.compose.daemon.DaemonBridgeCoordinator.groupIdForTab(it.id, state) }
                     daemonShareScope = if (daemonShareState.shares.any { it.scope == ai.rever.bossterm.compose.daemon.DaemonAttachProtocol.ShareScopeKind.GROUP && it.groupId == daemonShareGroupId })
                         ai.rever.bossterm.compose.daemon.DaemonAttachProtocol.ShareScopeKind.GROUP else ai.rever.bossterm.compose.daemon.DaemonAttachProtocol.ShareScopeKind.ALL
                     shareFocusTick++
@@ -1863,7 +1867,7 @@ fun TabbedTerminal(
                     sessionFor(tabIndex, paneId)?.workingDirectory?.value?.let { cwd ->
                         val openedInDaemon = daemonMode &&
                             ai.rever.bossterm.compose.daemon.DaemonBridgeCoordinator.isAttachedTo(state) &&
-                            ai.rever.bossterm.compose.daemon.DaemonBridgeCoordinator.openSession(cwd)
+                            ai.rever.bossterm.compose.daemon.DaemonBridgeCoordinator.openSession(cwd, state)
                         if (!openedInDaemon) {
                             tabController.createTab(
                                 workingDir = cwd,
@@ -1874,7 +1878,7 @@ fun TabbedTerminal(
                 },
                 onTabMoveToNewWindow = { index ->
                     val tab = tabController.tabs.getOrNull(index) ?: return@TabBar
-                    if (ai.rever.bossterm.compose.daemon.DaemonBridgeCoordinator.groupIdForTab(tab.id) != null) return@TabBar
+                    if (ai.rever.bossterm.compose.daemon.DaemonBridgeCoordinator.groupIdForTab(tab.id, state) != null) return@TabBar
                     val splitState = splitStates.remove(tab.id)
                     val extractedTab = tabController.extractTab(index) ?: return@TabBar
                     WindowManager.createWindowWithTab(extractedTab, splitState)
@@ -1922,7 +1926,7 @@ fun TabbedTerminal(
                     else {
                         val wd = t?.workingDirectory?.value
                         if (!(daemonMode && ai.rever.bossterm.compose.daemon.DaemonBridgeCoordinator.isAttachedTo(state) &&
-                            ai.rever.bossterm.compose.daemon.DaemonBridgeCoordinator.openSession(wd))) {
+                            ai.rever.bossterm.compose.daemon.DaemonBridgeCoordinator.openSession(wd, state))) {
                             tabController.createTab(workingDir = wd)
                         }
                     }
@@ -2176,7 +2180,7 @@ fun TabbedTerminal(
                 onNewTabAtCurrentPath = { cwd ->
                     val openedInDaemon = daemonMode &&
                         ai.rever.bossterm.compose.daemon.DaemonBridgeCoordinator.isAttachedTo(state) &&
-                        ai.rever.bossterm.compose.daemon.DaemonBridgeCoordinator.openSession(cwd)
+                        ai.rever.bossterm.compose.daemon.DaemonBridgeCoordinator.openSession(cwd, state)
                     if (!openedInDaemon) {
                         tabController.createTab(
                             workingDir = cwd,

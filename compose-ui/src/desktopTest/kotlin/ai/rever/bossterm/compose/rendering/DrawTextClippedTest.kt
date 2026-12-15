@@ -29,7 +29,7 @@ import kotlin.test.assertTrue
  * this. Compose 1.12 also handles these coordinates; keep testing both paths
  * so a future dependency update cannot reintroduce the crash unnoticed.
  */
-class DrawTextClippedTest {
+class DrawTextClippedTest : ai.rever.bossterm.compose.SkikoRenderingTest() {
 
     private val measurer = TextMeasurer(
         defaultFontFamilyResolver = createFontFamilyResolver(),

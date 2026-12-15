@@ -36,7 +36,7 @@ import androidx.compose.ui.graphics.drawscope.inset
 import androidx.compose.ui.graphics.drawscope.clipRect
 import kotlin.test.assertEquals
 
-class TerminalViewportTest {
+class TerminalViewportTest : ai.rever.bossterm.compose.SkikoRenderingTest() {
     @Test fun gutterVisibilityPersistsWithoutChangingLayout() {
         val defaults = Json.decodeFromString(TerminalSettings.serializer(), "{}")
         assertEquals(false, defaults.showScrollbarGutter)

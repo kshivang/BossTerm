@@ -22,7 +22,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
-class CursorOverlayTest {
+class CursorOverlayTest : ai.rever.bossterm.compose.SkikoRenderingTest() {
 
     private class LayerCountingCanvas(private val delegate: Canvas) : Canvas by delegate {
         var savedLayerCount = 0

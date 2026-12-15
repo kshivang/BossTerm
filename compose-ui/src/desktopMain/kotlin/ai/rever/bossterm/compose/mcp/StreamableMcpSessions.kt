@@ -87,11 +87,11 @@ internal class StreamableMcpSessions(
 
     private suspend fun initializeSession(call: ApplicationCall) {
         val transport = StreamableHttpServerTransport(
-            enableJsonResponse = true,
-            // Not dropped, just not duplicated: the manager's app-level
-            // intercept already 403s any non-loopback Host header before
-            // routing, so it covers /mcp along with every other route.
-            enableDnsRebindingProtection = false
+            StreamableHttpServerTransport.Configuration(
+                enableJsonResponse = true,
+                // The manager rejects non-loopback Host headers before routing.
+                enableDnsRebindingProtection = false
+            )
         )
         transport.setOnSessionInitialized { id ->
             sessions[id] = Entry(transport).apply { lastActivityMs = clock() }

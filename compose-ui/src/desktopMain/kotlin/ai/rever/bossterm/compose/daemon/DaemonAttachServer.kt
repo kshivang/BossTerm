@@ -4,6 +4,7 @@ import io.ktor.server.application.install
 import io.ktor.server.cio.CIO
 import io.ktor.server.cio.CIOApplicationEngine
 import io.ktor.server.engine.EmbeddedServer
+import ai.rever.bossterm.compose.server.cioServerScope
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.routing.routing
 import io.ktor.server.websocket.WebSockets
@@ -86,7 +87,7 @@ class DaemonAttachServer(
 
     /** Bind on loopback, trying [desiredPort]..+9. Returns the bound port or -1. */
     @Synchronized
-    fun start(desiredPort: Int = 7682): Int {
+    fun start(desiredPort: Int = ai.rever.bossterm.compose.mcp.StandalonePorts.ATTACH): Int {
         if (engine != null) return boundPort
         if (desiredPort !in 0..65535) {
             log.error("attach: invalid port {}", desiredPort)
@@ -102,7 +103,7 @@ class DaemonAttachServer(
         for (offset in 0 until if (desiredPort == 0) 1 else 10) {
             val port = desiredPort + offset
             if (port > 65535) break
-            val srv = embeddedServer(CIO, host = HOST, port = port) {
+            val srv = cioServerScope.embeddedServer(CIO, host = HOST, port = port) {
                 install(WebSockets)
                 routing { webSocket("/attach") { serve(this) } }
             }

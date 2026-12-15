@@ -104,7 +104,8 @@ class TerminalSessionEngine(
     private val exitNotified = java.util.concurrent.atomic.AtomicBoolean(false)
 
     // Admission is synchronous; lifecycle completion releases slots after all owned loops stop.
-    private var slotsReserved = false
+    internal var slotsReserved = false
+        private set
     private val slotsReleased = java.util.concurrent.atomic.AtomicBoolean(false)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + engineWorker.asContextElement(this))

@@ -1,5 +1,7 @@
 package ai.rever.bossterm.compose.daemon
 
+import ai.rever.bossterm.compose.mcp.SseMcpSessions
+import ai.rever.bossterm.compose.mcp.mountSseMcp
 import ai.rever.bossterm.compose.settings.SettingsManager
 import ai.rever.bossterm.compose.voice.StampCachedValue
 import ai.rever.bossterm.compose.voice.VoiceAgentStorage
@@ -10,13 +12,13 @@ import io.ktor.server.application.install
 import io.ktor.server.cio.CIO
 import io.ktor.server.cio.CIOApplicationEngine
 import io.ktor.server.engine.EmbeddedServer
+import ai.rever.bossterm.compose.server.cioServerScope
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.routing
 import io.ktor.server.sse.SSE
 import io.modelcontextprotocol.kotlin.sdk.server.Server
 import io.modelcontextprotocol.kotlin.sdk.server.ServerOptions
-import io.modelcontextprotocol.kotlin.sdk.server.mcp
 import io.modelcontextprotocol.kotlin.sdk.types.CallToolResult
 import io.modelcontextprotocol.kotlin.sdk.types.Implementation
 import io.modelcontextprotocol.kotlin.sdk.types.ServerCapabilities
@@ -234,7 +236,7 @@ class DaemonMcpServer(
             val allowed = setOf("127.0.0.1", "localhost", "127.0.0.1:$port", "localhost:$port")
             var candidate: EmbeddedServer<CIOApplicationEngine, CIOApplicationEngine.Configuration>? = null
             try {
-                val srv = embeddedServer(CIO, host = HOST, port = port) {
+                val srv = cioServerScope.embeddedServer(CIO, host = HOST, port = port) {
                     install(SSE)
                     intercept(ApplicationCallPipeline.Plugins) {
                         // Treat an ABSENT/empty Host as untrusted (don't fall back to the server's own
@@ -248,7 +250,10 @@ class DaemonMcpServer(
                             return@intercept // stop the pipeline here — don't fall through to routing
                         }
                     }
-                    routing { mcp { createServer() } }
+                    // Not the SDK's `Route.mcp { }`: it never released a client that left, so each
+                    // connection's Server stayed reachable (and in [liveServers]) for good. See
+                    // [SseMcpSessions]; a fresh Server per connection, as before.
+                    routing { mountSseMcp(SseMcpSessions { createServer() }) }
                 }
                 candidate = srv
                 srv.start(wait = false)

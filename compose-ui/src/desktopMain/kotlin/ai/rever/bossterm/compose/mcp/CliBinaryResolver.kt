@@ -148,6 +148,62 @@ internal object CliBinaryResolver {
         return binary
     }
 
+    /**
+     * The `PATH` to give a CLI child spawned by [resolvedHead], or null when the head is not an
+     * absolute path (unresolved, or Windows) and the inherited `PATH` should stand.
+     *
+     * Why: resolving the head only finds the CLI itself. npm-installed CLIs (`codex`, `gemini`,
+     * an npm `claude`) are `#!/usr/bin/env node` scripts, so under the bare launchd `PATH` a
+     * Finder-launched app inherits, the script starts and then dies with `env: node: No such
+     * file or directory` (exit 127) - the attach fails even though the binary was found.
+     *
+     * The inherited `PATH` is kept whole and in order; directories are only ever appended
+     * after it, so nothing the user's `PATH` already provides (their chosen `node`, `python`,
+     * `git`) is shadowed. Appended, in order: the head's own directory (where npm, Homebrew,
+     * nvm and Volta put `node` beside the CLIs it runs), [interpreterDirs] (computed by the
+     * function of the same name), then [extraDirs] (the well-known install dirs). Entries are compared
+     * after [File] normalization, so `/opt/homebrew/bin/` and `/opt/homebrew/bin` count once.
+     */
+    internal fun childPath(
+        resolvedHead: String,
+        inheritedPath: String,
+        interpreterDirs: List<File>,
+        extraDirs: List<File>
+    ): String? {
+        val head = File(resolvedHead)
+        if (!head.isAbsolute) return null
+        val entries = LinkedHashSet<String>()
+        inheritedPath.split(File.pathSeparatorChar).filter { it.isNotBlank() }.forEach { entries.add(File(it).path) }
+        (listOfNotNull(head.parentFile) + interpreterDirs + extraDirs).forEach { entries.add(it.path) }
+        return entries.joinToString(File.pathSeparator)
+    }
+
+    /**
+     * The directory holding `node`, when [head] is a Node script (`#!` line naming node) and no
+     * executable `node` sits beside it; empty otherwise. Covers a CLI under a custom npm prefix
+     * (`~/.npm-global/bin`), bun or pnpm while `node` itself comes from nvm or asdf - there the
+     * head's directory alone does not reach an interpreter. [resolveNode] defaults to [resolve],
+     * so the lookup shares its PATH / well-known-dir / login-shell search and its caches, and is
+     * only paid for Node scripts.
+     */
+    internal fun interpreterDirs(head: File, resolveNode: () -> String = { resolve("node") }): List<File> {
+        if (!head.isAbsolute || !isNodeScript(head)) return emptyList()
+        if (head.parentFile?.let { File(it, "node") }?.let { it.isFile && it.canExecute() } == true) return emptyList()
+        val node = File(resolveNode())
+        return listOfNotNull(node.takeIf { it.isAbsolute }?.parentFile)
+    }
+
+    /** True when [file]'s first line is a `#!` line naming node (`#!/usr/bin/env node`, …). */
+    internal fun isNodeScript(file: File): Boolean = runCatching {
+        file.inputStream().use { input ->
+            val buffer = ByteArray(256)
+            val read = input.read(buffer)
+            if (read < 2) return@use false
+            val firstLine = String(buffer, 0, read, Charsets.UTF_8).lineSequence().first()
+            firstLine.startsWith("#!") && "node" in firstLine
+        }
+    }.getOrDefault(false)
+
     internal fun wellKnownDirs(home: String): List<File> = listOf(
         // Claude Code's native installer target; also a common pipx/user-local bin.
         "$home/.local/bin",

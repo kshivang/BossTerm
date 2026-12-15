@@ -21,12 +21,12 @@ class DaemonLifecycleRegressionTest {
     @Test
     fun `close before start cannot spawn or reserve slots`() {
         val spawns = AtomicInteger()
-        val reserved = TerminalSessionSlots.usedThreads
         val core = core(services { spawns.incrementAndGet(); null })
         core.close()
         core.start()
         assertEquals(0, spawns.get())
-        assertEquals(reserved, TerminalSessionSlots.usedThreads)
+        // Other sessions can release slots concurrently with this assertion.
+        assertFalse(core.engine.slotsReserved)
     }
 
     @Test

@@ -10,6 +10,7 @@ import io.ktor.server.application.install
 import io.ktor.server.cio.CIO
 import io.ktor.server.cio.CIOApplicationEngine
 import io.ktor.server.engine.EmbeddedServer
+import ai.rever.bossterm.compose.server.cioServerScope
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.request.host
 import io.ktor.server.request.httpMethod
@@ -20,7 +21,6 @@ import io.ktor.server.routing.routing
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import io.ktor.server.sse.SSE
-import io.modelcontextprotocol.kotlin.sdk.server.mcp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableJob
 import kotlinx.coroutines.CoroutineScope
@@ -173,6 +173,11 @@ class BossTermMcpManager(
     // Guarded by [mutex] like the engine fields; null while stopped.
     private var streamableSessions: StreamableMcpSessions? = null
     private var streamableSweeperJob: Job? = null
+
+    // Legacy SSE (Claude Code and most MCP clients) connections of the running
+    // engine. Guarded by [mutex]; null while stopped. See [SseMcpSessions] for why
+    // this replaces the SDK's own `Route.mcp { }`.
+    private var sseSessions: SseMcpSessions? = null
 
     // Substitutes the closeAll step in [stopRunningEngineLocked]. The failure
     // that step guards against (NoClassDefFoundError from a classloader the
@@ -622,6 +627,7 @@ class BossTermMcpManager(
         val mcpServerWrapper = BossTermMcpServer(registry, config, settingsManager)
         val mcpServer = mcpServerWrapper.createServer()
         val streamable = StreamableMcpSessions(mcpServer)
+        val sse = SseMcpSessions { mcpServer }
         val allowedHosts = setOf("127.0.0.1", "localhost", "127.0.0.1:$port", "localhost:$port")
         try {
             if (port == desiredPort) {
@@ -632,7 +638,7 @@ class BossTermMcpManager(
                     HOST, port, PATH, desiredPort
                 )
             }
-            val engine = embeddedServer(CIO, host = HOST, port = port) {
+            val engine = cioServerScope.embeddedServer(CIO, host = HOST, port = port) {
                 install(SSE)
                 // DNS-rebinding defense: only accept Host headers that name a
                 // loopback target. Anything else (e.g. attacker.example
@@ -690,13 +696,10 @@ class BossTermMcpManager(
                         registry.setLastResolvedClientTab(resolved)
                     }
                 }
-                // SDK 0.8.3 quirk: both `Route.mcp { ... }` and
-                // `Routing.mcp(path, ...) { ... }` end up mounting SSE +
-                // POST at the application root regardless of any wrapping
-                // route, because the path overload's inner lambda re-invokes
-                // mcp(routing, block) against the original Routing. So we
-                // mount at root directly and advertise the URL as
-                // http://127.0.0.1:<port>/ — clients register that URL.
+                // The SSE + POST endpoints stay at the application root, where
+                // every registered client already points (http://127.0.0.1:<port>/).
+                // They are mounted by mountSseMcp rather than the SDK's
+                // `Route.mcp { }`, which never released a client that left.
                 routing {
                     // Identity for sibling instances: a starting instance's
                     // polite auto-reattach probes this to learn whether the
@@ -714,7 +717,7 @@ class BossTermMcpManager(
                         )
                     }
                     route(STREAMABLE_PATH) { mountStreamableMcp(streamable) }
-                    mcp { mcpServer }
+                    mountSseMcp(sse)
                 }
             }
             // Warm closeAll's suspend state-machine class while this
@@ -740,8 +743,9 @@ class BossTermMcpManager(
                 // fire-and-forget warm-up.
                 try {
                     streamable.closeAll()
+                    sse.closeAll()
                 } catch (t: Throwable) {
-                    log.warn("Streamable MCP closeAll warm-up failed: {}", t.toString())
+                    log.warn("MCP session closeAll warm-up failed: {}", t.toString())
                 }
             }
             engine.start(wait = false)
@@ -749,6 +753,7 @@ class BossTermMcpManager(
             runningPort = port
             runningServer = mcpServerWrapper
             streamableSessions = streamable
+            sseSessions = sse
             // Streamable HTTP clients that vanish without DELETE (crashed or
             // just exited, as codex does per invocation) leave sessions behind;
             // sweep them so a long-running app doesn't accrete one per run.
@@ -792,6 +797,7 @@ class BossTermMcpManager(
             streamableSweeperJob?.cancel()
             streamableSweeperJob = null
             streamableSessions = null
+            sseSessions = null
             runningEngine = null
             runningPort = null
             runningServer = null
@@ -950,6 +956,17 @@ class BossTermMcpManager(
                 log.warn("Failed to close streamable MCP sessions during engine stop: {}", t.toString())
             }
             streamableSessions = null
+            // engine.stop() has normally cancelled every SSE handler already, and
+            // each one closes its own transport on the way out; this catches any a
+            // stop that timed out left behind. Guarded for the same reason as above.
+            try {
+                sseSessions?.closeAll()
+            } catch (e: CancellationException) {
+                log.info("SSE MCP session close cancelled during engine stop; finishing bookkeeping")
+            } catch (t: Throwable) {
+                log.warn("Failed to close SSE MCP sessions during engine stop: {}", t.toString())
+            }
+            sseSessions = null
             // Detach the wrapper first so any in-flight manage_tools handler
             // (or a stray applyDisabledSet from the watcher) becomes a no-op
             // instead of mutating a Server that's no longer bound to any
@@ -976,7 +993,7 @@ class BossTermMcpManager(
      * `preferredShellWatcherJob`). Callers must check the setting before calling
      * this; the bind path and the watcher both do.
      *
-     * Reflects the *actual* bound port, including the 7676→7685 fallback range,
+     * Reflects the *actual* bound port, including the configured port’s ten-port fallback range,
      * so the hook doesn't need to know about fallback. Best-effort: any I/O
      * failure is logged at WARN and ignored — the marker is an optimization,
      * not a correctness lever.
@@ -1037,7 +1054,7 @@ class BossTermMcpManager(
 
     private companion object {
         private const val HOST = "127.0.0.1"
-        /** Path the SSE/POST endpoints are reachable at. SDK 0.8.3 only honors root. */
+        /** Path the SSE/POST endpoints are reachable at; registered clients point here. */
         private const val PATH = "/"
         /** Streamable HTTP endpoint for clients such as Codex. */
         private const val STREAMABLE_PATH = "/mcp"

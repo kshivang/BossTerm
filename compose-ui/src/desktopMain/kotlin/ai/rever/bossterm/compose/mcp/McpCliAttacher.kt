@@ -603,11 +603,20 @@ object McpCliAttacher {
      * The command head is resolved to an absolute path via [CliBinaryResolver]
      * — a packaged app launched from Finder/the Dock inherits the bare launchd
      * `PATH`, where none of these CLIs are findable and every attach would
-     * otherwise die with "CLI not found".
+     * otherwise die with "CLI not found". The child's `PATH` is widened too
+     * ([CliBinaryResolver.childPath]) so an npm-installed CLI's
+     * `#!/usr/bin/env node` can find `node`.
      */
     private fun runProcess(cmd: List<String>, timeoutSeconds: Long): ProcessOutcome {
         val resolved = listOf(CliBinaryResolver.resolve(cmd.first())) + cmd.drop(1)
-        val process = ProcessBuilder(resolved).redirectErrorStream(true).start()
+        val builder = ProcessBuilder(resolved).redirectErrorStream(true)
+        CliBinaryResolver.childPath(
+            resolvedHead = resolved.first(),
+            inheritedPath = builder.environment()["PATH"].orEmpty(),
+            interpreterDirs = CliBinaryResolver.interpreterDirs(File(resolved.first())),
+            extraDirs = CliBinaryResolver.wellKnownDirs(System.getProperty("user.home").orEmpty())
+        )?.let { builder.environment()["PATH"] = it }
+        val process = builder.start()
         try {
             // Signal EOF to any CLI that might be waiting on stdin.
             try {

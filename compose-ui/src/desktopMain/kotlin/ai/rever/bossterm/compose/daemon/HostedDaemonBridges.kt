@@ -48,8 +48,10 @@ internal object HostedDaemonBridges {
 
     /** External unload barrier. Ordinary disposal can be called inside a bridge's UI callback. */
     fun shutdownForUnload() {
-        entries.keys.toList().forEach(::unregister)
-        val jobs = retiring.values.toList()
+        states().forEach(::unregister)
+        // A retiring job can disappear between Collection.toList's size check and
+        // its single-element read. Iterate the concurrent view without checking size.
+        val jobs = retiring.values.asSequence().toList()
         if (jobs.isEmpty()) return
         if (javax.swing.SwingUtilities.isEventDispatchThread()) {
             // Pump cancellation of already-queued UI children while the external unload waits.
@@ -65,6 +67,6 @@ internal object HostedDaemonBridges {
 
     fun bridge(state: TabbedTerminalState?): DaemonSessionBridge? = state?.let { entries[it]?.bridge }
     fun contains(state: TabbedTerminalState?): Boolean = state != null && entries.containsKey(state)
-    fun states(): List<TabbedTerminalState> = entries.keys.toList()
+    fun states(): List<TabbedTerminalState> = entries.keys.asSequence().toList()
     fun bridges(): List<DaemonSessionBridge> = entries.values.mapNotNull { it.bridge }
 }

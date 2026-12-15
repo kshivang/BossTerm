@@ -187,6 +187,15 @@ through `environmentOverrides`, never import GUI or daemon registries into the e
 Regression tests live under `compose-ui/src/desktopTest/.../session/`,
 `tabs/LocalSessionEngineTest.kt`, `EmbeddedSessionEngineTest.kt`, and `daemon/`.
 
+Validate the first PTY size before publishing Connected or delivering queued input. A live
+process and open descriptor do not establish a usable terminal. Initialization failure must
+clean up the provisional process; never automatically respawn a configured command or replay
+input, since the process and shell startup files can already have side effects. Desktop resize
+and teardown share a lifecycle lock so closing streams cannot race an admitted native resize.
+Do not hold this lock across blocking reads, writes, or process-exit waits.
+If a process already exited when initial sizing fails, drain its buffered output without
+publishing Connected or delivering input. A short command's completed output must survive.
+
 Embedders that unload this library's classloader must stop UI/session admission first,
 call `disposeForUnload()` on their tabbed/embedded states on the UI owner thread, then
 call `TerminalRuntimeLifecycle.shutdownForUnload()` for the final classloader owner.

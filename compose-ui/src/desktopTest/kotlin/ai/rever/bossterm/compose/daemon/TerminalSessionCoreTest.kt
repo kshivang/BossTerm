@@ -44,7 +44,10 @@ class TerminalSessionCoreTest {
 
         core.start()
         try {
-            assertTrue(rawSeen.await(10, TimeUnit.SECONDS), "marker should arrive on the raw PTY output stream")
+            assertTrue(
+                rawSeen.await(10, TimeUnit.SECONDS),
+                "marker should arrive on the raw PTY output stream; state=${core.state.value}",
+            )
             // The emulator should have written the marker into the screen buffer too.
             assertTrue(exited.await(10, TimeUnit.SECONDS), "the shell process should exit and fire onExit")
             val screen = core.textBuffer.getScreenLines()
@@ -78,7 +81,10 @@ class TerminalSessionCoreTest {
             // Give the PTY a moment to come up, then send a line.
             Thread.sleep(300)
             core.writeInput("$marker\n")
-            assertTrue(seen.await(10, TimeUnit.SECONDS), "cat should echo the written input back over the PTY")
+            assertTrue(
+                seen.await(10, TimeUnit.SECONDS),
+                "cat should echo the written input back over the PTY; state=${core.state.value}; output=$raw",
+            )
         } finally {
             core.close()
         }

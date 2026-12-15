@@ -102,7 +102,7 @@ jobs:
 
       - name: Sign MSI with DigiCert KeyLocker
         # Pin the reviewed shared action; BossConsole uses main, not master.
-        uses: risa-labs-inc/BossConsole/.github/actions/sign-windows-msi@824884f1cf976bb91a14c95f0312162f097b5001
+        uses: risa-labs-inc/BossConsole/.github/actions/sign-windows-msi@eccc37fadabf7f05d948625cd3976a5e939afb89
         with:
           msi-path: ${{ steps.msi.outputs.path }}
           cert-host: ${{ secrets.CODE_SIGNING_CERT_HOST }}

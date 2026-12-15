@@ -437,7 +437,15 @@ class DaemonAttachServer(
     private class Attachment(val core: TerminalSessionCore, val tap: (String) -> Unit, val sizeTap: (Int, Int) -> Unit, val jobs: List<kotlinx.coroutines.Job>)
 
     private fun portAvailable(port: Int): Boolean =
-        runCatching { ServerSocket().use { it.reuseAddress = false; it.bind(InetSocketAddress(HOST, port)); true } }.getOrDefault(false)
+        runCatching {
+            ServerSocket().use { probe ->
+                // Linux can retain closed connections in TIME_WAIT after a daemon restart.
+                // SO_REUSEADDR permits those while still rejecting an active Linux listener.
+                probe.reuseAddress = System.getProperty("os.name") == "Linux"
+                probe.bind(InetSocketAddress(HOST, port))
+                true
+            }
+        }.getOrDefault(false)
 
     private fun constantTimeEquals(a: String, b: String): Boolean =
         MessageDigest.isEqual(a.toByteArray(Charsets.UTF_8), b.toByteArray(Charsets.UTF_8))

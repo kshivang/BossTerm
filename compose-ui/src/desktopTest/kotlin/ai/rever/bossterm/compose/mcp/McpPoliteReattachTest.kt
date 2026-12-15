@@ -76,7 +76,8 @@ class McpPoliteReattachTest {
             server.start()
             val port = server.address.port
 
-            assertEquals("boss", McpInstanceProbe.liveServerName(port))
+            // Allow for cold HTTP server startup on busy CI workers.
+            assertEquals("boss", McpInstanceProbe.liveServerName(port, timeoutMs = 5_000))
         } finally {
             server.stop(0)
         }
@@ -97,7 +98,7 @@ class McpPoliteReattachTest {
             server.start()
             val registeredPort = server.address.port
 
-            val owner = McpInstanceProbe.liveServerName(registeredPort)
+            val owner = McpInstanceProbe.liveServerName(registeredPort, timeoutMs = 5_000)
             assertEquals("bossterm", owner)
             // A 'boss' instance probing a live 'bossterm' owner must still
             // claim the entry — it is named after US, not the other app.

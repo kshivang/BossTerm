@@ -1,5 +1,9 @@
 package ai.rever.bossterm.compose.mcp
 
+import ai.rever.bossterm.terminal.model.image.ImageFormat
+
+import ai.rever.bossterm.terminal.model.image.ImageDecodeLimits
+
 import ai.rever.bossterm.compose.TabbedTerminalState
 import ai.rever.bossterm.compose.TerminalSession
 import ai.rever.bossterm.compose.debug.ChunkSource
@@ -9,10 +13,8 @@ import ai.rever.bossterm.compose.tabs.TerminalTab
 import ai.rever.bossterm.compose.util.stripTrailingSubmit
 import ai.rever.bossterm.compose.util.submitLine
 import ai.rever.bossterm.terminal.model.CommandStateListener
-import java.io.ByteArrayInputStream
 import java.io.File
 import java.util.Base64
-import javax.imageio.ImageIO
 import io.modelcontextprotocol.kotlin.sdk.server.Server
 import io.modelcontextprotocol.kotlin.sdk.server.ServerOptions
 import io.modelcontextprotocol.kotlin.sdk.types.CallToolRequest
@@ -1450,19 +1452,13 @@ class BossTermMcpServer(
                 decoded
             }
 
-            // --- 2. Ensure the bytes can be PLACED. The emulator's OSC 1337 handler
-            //        reads intrinsic dimensions via ImageIO, which has no WebP reader in
-            //        a stock JDK. Gate on ImageIO; if it can't read the bytes, fall back
-            //        to Compose (the renderer's own decoder, which does handle WebP) and
-            //        transcode to PNG so placement and rendering stay on one decoder —
-            //        this is why a valid .webp still works even though ImageIO can't read it.
-            var bytesToSend = imageBytes
-            val imageIoReadable = try {
-                ImageIO.read(ByteArrayInputStream(imageBytes))?.let { it.width > 0 && it.height > 0 } ?: false
-            } catch (e: Exception) {
-                false
+            // Reject oversized raster dimensions before any native decode or transcode.
+            if (ImageDecodeLimits.dimensions(imageBytes) == null) {
+                return@addTool errorResult(ImageDecodeLimits.REJECTION_MESSAGE)
             }
-            if (!imageIoReadable) {
+            var bytesToSend = imageBytes
+            if (ImageFormat.detect(imageBytes) ==
+                ImageFormat.WEBP) {
                 val transcoded = try {
                     transcodeImageToPng(imageBytes)
                 } catch (e: Throwable) {

@@ -2295,10 +2295,12 @@ fun ProperTerminal(
           //
           // Published from a SideEffect - the apply phase, after composition and before
           // layout/draw - so the overlay paints this frame's values in this frame.
+          val bufferCursorRow = (cursorY - 1).coerceAtLeast(0)
+          val cursorLine = bufferSnapshot.getLine(bufferCursorRow)
+          val cursorImageCell = cursorLine.getImageCellAt(effectiveCursorX)
+          val cursorDecodedImage = cursorImageCell?.let { renderFrame.imagesById[it.imageId] }
+              ?.let { ImageRenderer.getOrDecodeImage(it) }
           SideEffect {
-            val bufferCursorRow = (cursorY - 1).coerceAtLeast(0)
-            val cursorLine = bufferSnapshot.getLine(bufferCursorRow)
-            val cursorImageCell = cursorLine.getImageCellAt(effectiveCursorX)
             paintState.cursorFrame = CursorFrame(
               visible = cursorVisible,
               shape = cursorShape,
@@ -2336,8 +2338,7 @@ fun ProperTerminal(
               glyphFontSize = effectiveFontSize,
               glyphMeasurer = textMeasurer,
               imageCell = cursorImageCell,
-              imageBitmap = cursorImageCell?.let { renderFrame.imagesById[it.imageId] }
-                ?.let { ImageRenderer.getOrDecodeImage(it) },
+              imageBitmap = cursorDecodedImage,
             )
           }
           CursorOverlay(paintState, terminalScrollbarWidth, terminalRightGap)

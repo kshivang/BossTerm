@@ -6,8 +6,6 @@ import androidx.compose.ui.res.loadImageBitmap
 import ai.rever.bossterm.terminal.model.image.ImageDimensionCalculator
 import ai.rever.bossterm.terminal.model.image.TerminalImage
 import ai.rever.bossterm.terminal.model.image.TerminalImagePlacement
-import org.slf4j.LoggerFactory
-import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Image renderer for terminal inline images.
@@ -18,52 +16,25 @@ import java.util.concurrent.ConcurrentHashMap
  * - Rendering images at correct positions in the terminal canvas
  */
 object ImageRenderer {
-    private val LOG = LoggerFactory.getLogger(ImageRenderer::class.java)
+    private val revision = androidx.compose.runtime.mutableIntStateOf(0)
+    private val cache = DecodedImageCache<ImageBitmap>(
+        decode = { data ->
+            // The host Compose loader owns the Skia bridge in embedded BOSS.
+            @Suppress("DEPRECATION")
+            data.inputStream().use { loadImageBitmap(it) }
+        },
+        changed = { revision.intValue++ },
+    )
 
-    /**
-     * Cache for decoded images. Maps image ID to decoded ImageBitmap.
-     * Uses weak references implicitly through the LRU eviction.
-     */
-    private val imageCache = ConcurrentHashMap<Long, ImageBitmap>()
-    private const val MAX_CACHE_SIZE = 100
-
-    /**
-     * Get or decode an image from the cache.
-     */
     fun getOrDecodeImage(image: TerminalImage): ImageBitmap? {
-        return imageCache.getOrPut(image.id) {
-            try {
-                // Decode inside host Compose, whose loader owns Skia on BOSS 9.5.25.
-                @Suppress("DEPRECATION")
-                image.data.inputStream().use { loadImageBitmap(it) }
-            } catch (e: Exception) {
-                LOG.warn("Failed to decode image {}: {}", image.id, e.message)
-                return null
-            }
-        }.also {
-            // Simple LRU: remove oldest if over capacity
-            if (imageCache.size > MAX_CACHE_SIZE) {
-                val oldest = imageCache.keys.firstOrNull()
-                if (oldest != null) {
-                    imageCache.remove(oldest)
-                }
-            }
-        }
+        revision.intValue // Paint observes completion, even when terminal output is idle.
+        return cache.get(image)
     }
-
-    /**
-     * Clear cached image by ID (when image is removed from terminal).
-     */
-    fun clearCachedImage(imageId: Long) {
-        imageCache.remove(imageId)
-    }
-
-    /**
-     * Clear all cached images.
-     */
-    fun clearCache() {
-        imageCache.clear()
-    }
+    fun failed(image: TerminalImage): Boolean = cache.failed(image)
+    fun clearCachedImage(imageId: Long) = cache.remove(imageId)
+    fun clearCache() = cache.clear()
+    internal fun shutdownForUnload() = cache.shutdown()
+    internal fun activateHostLifetime() = cache.activate()
 
     /**
      * Render all images in the visible area.
@@ -86,8 +57,6 @@ object ImageRenderer {
         terminalHeightCells: Int
     ) {
         for (placement in placements) {
-            val bitmap = getOrDecodeImage(placement.image) ?: continue
-
             // Recalculate dimensions with actual cell metrics
             val dimensions = ImageDimensionCalculator.calculate(
                 image = placement.image,
@@ -107,6 +76,8 @@ object ImageRenderer {
             if (screenRow + dimensions.cellHeight < 0 || screenRow >= visibleRows) {
                 continue
             }
+
+            val bitmap = getOrDecodeImage(placement.image) ?: continue
 
             // Calculate pixel position
             val x = screenCol * cellWidth

@@ -28,6 +28,7 @@ object TerminalRuntimeLifecycle {
             if (accepting) return
             check(shutdown == null && engines.isEmpty()) { "Terminal runtime shutdown is still in progress" }
             accepting = true
+            ai.rever.bossterm.compose.rendering.ImageRenderer.activateHostLifetime()
         }
     }
 
@@ -76,6 +77,7 @@ object TerminalRuntimeLifecycle {
             return
         }
         try {
+            ai.rever.bossterm.compose.rendering.ImageRenderer.shutdownForUnload()
             snapshot.forEach { (engine, _) -> engine.close() }
             snapshot.forEach { (_, retirement) ->
                 val finished = CountDownLatch(1)

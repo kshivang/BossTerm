@@ -78,6 +78,25 @@ class BossEmulatorGraphicsTest {
         assertEquals(listOf("tail"), recording.text)
     }
 
+    @Test
+    fun oversizedOscImagesLeaveVisibleExplanationForSingleAndMultipartTransfers() {
+        val bytes = java.io.ByteArrayOutputStream().also {
+            javax.imageio.ImageIO.write(java.awt.image.BufferedImage(1, 1, 2), "png", it)
+        }.toByteArray()
+        java.nio.ByteBuffer.wrap(bytes, 16, 8).putInt(100000).putInt(100000)
+        val encoded = Base64.getEncoder().encodeToString(bytes)
+        val single = "${Ascii.ESC}]1337;File=inline=1:$encoded${Ascii.BEL}"
+        val multipart = "${Ascii.ESC}]1337;MultipartFile=inline=1${Ascii.BEL}" +
+            "${Ascii.ESC}]1337;FilePart=$encoded${Ascii.BEL}" +
+            "${Ascii.ESC}]1337;FileEnd${Ascii.BEL}"
+        for (input in listOf(single, multipart)) {
+            val recording = RecordingTerminal()
+            emulate(input, recording)
+            assertEquals(emptyList(), recording.images)
+            assertEquals(listOf(ai.rever.bossterm.terminal.model.image.ImageDecodeLimits.REJECTION_MESSAGE), recording.text)
+        }
+    }
+
     private fun emulate(
         input: String,
         recording: RecordingTerminal,

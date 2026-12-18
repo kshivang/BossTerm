@@ -1,5 +1,7 @@
 package ai.rever.bossterm.terminal.emulator
 
+import ai.rever.bossterm.terminal.model.image.ImageDecodeLimits
+
 import ai.rever.bossterm.core.Color
 import ai.rever.bossterm.core.util.Ascii
 import ai.rever.bossterm.core.util.TermSize
@@ -18,8 +20,6 @@ import ai.rever.bossterm.terminal.model.image.ImageFormat
 import ai.rever.bossterm.terminal.model.image.TerminalImage
 import org.slf4j.Logger
 import java.util.Base64
-import javax.imageio.ImageIO
-import java.io.ByteArrayInputStream
 import org.slf4j.LoggerFactory
 import java.io.IOException
 import java.lang.Boolean
@@ -917,20 +917,12 @@ class BossEmulator(dataStream: TerminalDataStream, terminal: Terminal?) :
 
         // Detect image format and get intrinsic dimensions
         val format = ImageFormat.detect(imageData)
-        var intrinsicWidth = 0
-        var intrinsicHeight = 0
-
-        try {
-            val bufferedImage = ImageIO.read(ByteArrayInputStream(imageData))
-            if (bufferedImage != null) {
-                intrinsicWidth = bufferedImage.width
-                intrinsicHeight = bufferedImage.height
-            }
-        } catch (e: Exception) {
-            // Failed to read image dimensions
-        }
+        val dimensions = ImageDecodeLimits.dimensions(imageData)
+        val intrinsicWidth = dimensions?.first ?: 0
+        val intrinsicHeight = dimensions?.second ?: 0
 
         if (intrinsicWidth == 0 || intrinsicHeight == 0) {
+            myTerminal?.writeCharacters(ImageDecodeLimits.REJECTION_MESSAGE)
             return false
         }
 
@@ -1047,20 +1039,12 @@ class BossEmulator(dataStream: TerminalDataStream, terminal: Terminal?) :
 
         // Detect image format and get intrinsic dimensions
         val format = ImageFormat.detect(imageData)
-        var intrinsicWidth = 0
-        var intrinsicHeight = 0
-
-        try {
-            val bufferedImage = ImageIO.read(ByteArrayInputStream(imageData))
-            if (bufferedImage != null) {
-                intrinsicWidth = bufferedImage.width
-                intrinsicHeight = bufferedImage.height
-            }
-        } catch (e: Exception) {
-            // Failed to read image dimensions
-        }
+        val dimensions = ImageDecodeLimits.dimensions(imageData)
+        val intrinsicWidth = dimensions?.first ?: 0
+        val intrinsicHeight = dimensions?.second ?: 0
 
         if (intrinsicWidth == 0 || intrinsicHeight == 0) {
+            myTerminal?.writeCharacters(ImageDecodeLimits.REJECTION_MESSAGE)
             multipartState = null
             return false
         }

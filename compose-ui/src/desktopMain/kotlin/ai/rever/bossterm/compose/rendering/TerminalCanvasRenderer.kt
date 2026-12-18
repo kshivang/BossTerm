@@ -1,5 +1,7 @@
 package ai.rever.bossterm.compose.rendering
 
+import ai.rever.bossterm.terminal.model.image.ImageDecodeLimits
+
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
@@ -932,6 +934,14 @@ object TerminalCanvasRenderer {
                     val image = ctx.imageDataById[imageCell.imageId]
                     if (image != null) {
                         val bitmap = ImageRenderer.getOrDecodeImage(image)
+                        if (bitmap == null && ImageRenderer.failed(image) &&
+                            imageCell.cellX == 0 && imageCell.cellY == 0) {
+                            drawTextClipped(
+                                ctx.textMeasurer, ImageDecodeLimits.REJECTION_MESSAGE,
+                                Offset(visualCol * ctx.cellWidth, row * ctx.cellHeight),
+                                TextStyle(color = Color.Red, fontSize = ctx.fontSize.sp),
+                            )
+                        }
                         if (bitmap != null) {
                             // The footprint is a one-time snapshot of the insertion grid. Re-fit
                             // against the live width, then use the same slice calculation as the

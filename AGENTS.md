@@ -195,6 +195,18 @@ The runtime barrier also drains engines whose tabs were already closed. Ordinary
 never run inside terminal workers or synchronous terminal callbacks. A same-loader
 plugin re-registration calls `activateHostLifetime()` before allowing new terminals.
 
+### Inline image decode limits
+
+Terminal image paint must never synchronously decode pixels. `ImageRenderer` uses one owned
+worker, an 8 Mi-pixel / 16 MiB encoded admission limit, a 64 MiB retained decoded cache, and a
+bounded queue. Header checks also protect OSC placement and MCP transcoding. GIF logical canvas
+and static WebP frame/canvas dimensions must all fit before native allocation; animated WebP is
+rejected. Keep the host Compose `loadImageBitmap` bridge for embedded classloader compatibility.
+Failures are remembered by image object identity, and eviction backs off to avoid repaint churn.
+Completion must invalidate both text paint and cursor composition. The runtime unload barrier
+stops admission and drains active decoding before its classloader closes. Cache bytes bound
+retained bitmaps, not total process native memory or the timing of GC cleanup.
+
 ### Platform Detection
 Use `ShellCustomizationUtils` for platform checks - never raw `System.getProperty("os.name")`:
 - `ShellCustomizationUtils.isWindows()`

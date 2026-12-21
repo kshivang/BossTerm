@@ -29,7 +29,7 @@ plugins {
 
 group = "ai.rever.bossterm"
 
-val ktorVersion = "3.6.2"
+val ktorVersion = "3.6.3"
 
 repositories {
     mavenCentral()

@@ -31,8 +31,11 @@ import javax.crypto.spec.SecretKeySpec
  *
  * Nonces are 32 random bytes in hex. The role label keeps one side's proof from being reflected
  * back as the other's.
+ *
+ * The nonce and proof functions are public for embedders that speak either protocol with their own
+ * socket or WebSocket client; the exchange over this library's Ktor sessions stays internal.
  */
-internal object DaemonProof {
+object DaemonProof {
     /** Bound on each step of the WebSocket exchange, so a silent peer cannot hold a connection. */
     private const val STEP_TIMEOUT_MS = 5_000L
     private const val NONCE_BYTES = 32
@@ -63,7 +66,7 @@ internal object DaemonProof {
     }
 
     /** Daemon side of the WebSocket exchange. True once the client has proved it knows [secret]. */
-    suspend fun accept(ws: DefaultWebSocketSession, secret: String, stepTimeoutMs: Long = STEP_TIMEOUT_MS): Boolean {
+    internal suspend fun accept(ws: DefaultWebSocketSession, secret: String, stepTimeoutMs: Long = STEP_TIMEOUT_MS): Boolean {
         val daemonNonce = nonce()
         ws.send(Frame.Text(daemonNonce))
         val clientNonce = ws.receiveText(stepTimeoutMs)?.takeIf(::isNonce) ?: return false
@@ -76,7 +79,7 @@ internal object DaemonProof {
      * Client side of the WebSocket exchange. True once the daemon has proved it knows [secret]; the
      * client's own proof is sent only then.
      */
-    suspend fun connect(ws: DefaultWebSocketSession, secret: String, stepTimeoutMs: Long = STEP_TIMEOUT_MS): Boolean {
+    internal suspend fun connect(ws: DefaultWebSocketSession, secret: String, stepTimeoutMs: Long = STEP_TIMEOUT_MS): Boolean {
         val daemonNonce = ws.receiveText(stepTimeoutMs)?.takeIf(::isNonce) ?: return false
         val clientNonce = nonce()
         ws.send(Frame.Text(clientNonce))

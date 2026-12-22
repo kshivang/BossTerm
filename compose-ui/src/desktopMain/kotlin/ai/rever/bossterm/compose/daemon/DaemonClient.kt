@@ -14,7 +14,7 @@ import java.nio.channels.FileLock
 
 /**
  * GUI-side client for the BossTerm daemon: discover a running daemon (via [BossTermPaths.daemonPortFile]),
- * authenticate with its secret, spawn one if absent, and issue control verbs. Modeled on the
+ * authenticate both ways with its secret (never sent, see [DaemonProof]), spawn one if absent, and issue control verbs. Modeled on the
  * single-instance deep-link forwarder, extended with:
  *  - a HELLO/version handshake so the GUI never talks to an incompatible daemon,
  *  - stale-file fallback (a `kill -9`'d daemon leaves a dead port file),
@@ -41,7 +41,7 @@ class DaemonClient {
         if (!spawnIfAbsent) return null
         // A live incompatible daemon still owns the profile and its sessions. Spawning a second
         // process cannot repair the protocol mismatch and only delays the GUI's fallback.
-        DaemonControlChannel.readEndpoint()?.let { if (ping(it)) return null }
+        DaemonControlChannel.readEndpoint()?.let { if (isLive(it)) return null }
         return spawnRaceGuarded()?.also { endpoint = it }
     }
 
@@ -49,7 +49,7 @@ class DaemonClient {
     fun request(verb: String, arg: String = ""): String? {
         if (verb.any { it.isWhitespace() } || arg.contains('\n') || arg.contains('\r')) return null
         val ep = endpoint ?: return null
-        return rawRequest(ep, if (arg.isEmpty()) "${ep.secret} $verb" else "${ep.secret} $verb $arg")
+        return rawRequest(ep, if (arg.isEmpty()) verb else "$verb $arg")
     }
 
     // ---- discovery / handshake ----
@@ -59,7 +59,7 @@ class DaemonClient {
         val ep = DaemonControlChannel.readEndpoint() ?: return null
         return if (isCompatibleLiveDaemon(ep)) ep else {
             // Dead or incompatible daemon left a port file behind.
-            if (!ping(ep)) {
+            if (!isLive(ep)) {
                 log.info("Stale daemon.port (no live daemon); will respawn")
                 // Only delete if the file STILL describes the daemon we just probed — under a
                 // shutdown/start race a newer daemon may have rewritten it, and deleting that would
@@ -85,7 +85,7 @@ class DaemonClient {
      * string is surfaced ([Endpoint.version]) for diagnostics/logging only.
      */
     private fun isCompatibleLiveDaemon(ep: DaemonControlChannel.Companion.Endpoint): Boolean {
-        val hello = rawRequest(ep, "${ep.secret} ${DaemonProtocol.HELLO}") ?: return false
+        val hello = rawRequest(ep, DaemonProtocol.HELLO) ?: return false
         // "OK <version> <proto> <pid>". Guard the prefix so an "ERR …" reply isn't parsed as a
         // (coincidental) proto via the no-op removePrefix.
         if (!hello.startsWith("OK ")) return false
@@ -94,8 +94,17 @@ class DaemonClient {
         return proto == DaemonControlChannel.PROTOCOL_VERSION
     }
 
-    private fun ping(ep: DaemonControlChannel.Companion.Endpoint): Boolean =
-        rawRequest(ep, "${ep.secret} ${DaemonProtocol.PING}")?.trim() == "PONG"
+    /**
+     * Whether a daemon answers at [ep]. A daemon that speaks the challenge-response must prove itself:
+     * a listener on its port that cannot is a dead daemon's port taken over, whatever else is running.
+     * One from before it (control protocol 1) must not be sent the secret to find out; it counts as live
+     * while it holds [DaemonInstanceLock], which every such daemon takes at start.
+     */
+    internal fun isLive(ep: DaemonControlChannel.Companion.Endpoint): Boolean =
+        if (ep.speaksProof()) rawRequest(ep, DaemonProtocol.PING)?.trim() == "PONG" else DaemonInstanceLock.isHeld()
+
+    /** Its `daemon.port` says whether the daemon was written by a build with the challenge-response. */
+    private fun DaemonControlChannel.Companion.Endpoint.speaksProof() = protocolVersion >= PROOF_PROTOCOL
 
     // ---- spawn with single-spawn race guard ----
 
@@ -174,24 +183,31 @@ class DaemonClient {
         return null
     }
 
-    private fun rawRequest(ep: DaemonControlChannel.Companion.Endpoint, line: String): String? = try {
+    private fun rawRequest(ep: DaemonControlChannel.Companion.Endpoint, line: String): String? = if (!ep.speaksProof()) null else try {
         Socket().use { sock ->
             sock.connect(InetSocketAddress(InetAddress.getLoopbackAddress(), ep.port), 1000)
             sock.soTimeout = 3000
-            OutputStreamWriter(sock.getOutputStream(), StandardCharsets.UTF_8).apply {
-                write(line); write("\n"); flush()
-            }
+            val writer = OutputStreamWriter(sock.getOutputStream(), StandardCharsets.UTF_8)
             val reader = BufferedReader(InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8))
-            val response = StringBuilder()
-            var consumed = 0
-            while (consumed++ <= 1024 * 1024) {
-                val ch = reader.read()
-                if (ch == -1 || ch == '\n'.code) return@use response.toString().takeIf { it.isNotEmpty() }
-                if (ch != '\r'.code) response.append(ch.toChar())
-            }
-            null
+            // The daemon proves it knows the secret before it is sent anything but a nonce: whoever
+            // else listens on a dead daemon's port gets neither the secret nor the request.
+            val clientNonce = DaemonProof.nonce()
+            writer.write("$clientNonce\n"); writer.flush()
+            val (daemonNonce, presented) = DaemonControlChannel.readLineBounded(reader, PROOF_LINE_CHARS)?.split(' ')?.takeIf { it.size == 2 } ?: return@use null
+            if (!DaemonProof.isNonce(daemonNonce)) return@use null
+            if (!DaemonProof.matches(presented, DaemonProof.daemonProof(ep.secret, clientNonce, daemonNonce))) return@use null
+            writer.write(DaemonProof.clientProof(ep.secret, daemonNonce, clientNonce) + " " + line + "\n"); writer.flush()
+            DaemonControlChannel.readLineBounded(reader, 1024 * 1024)?.takeIf { it.isNotEmpty() }
         }
     } catch (e: Exception) {
         null
+    }
+
+    private companion object {
+        /** A nonce and a proof are 64 hex chars each; anything much longer is not this protocol. */
+        const val PROOF_LINE_CHARS = 256
+
+        /** The first control protocol with the challenge-response. */
+        const val PROOF_PROTOCOL = 2
     }
 }

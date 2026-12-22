@@ -4,7 +4,6 @@ import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.websocket.WebSockets
 import io.ktor.client.plugins.websocket.webSocket
-import io.ktor.client.request.header
 import io.ktor.websocket.Frame
 import io.ktor.websocket.readText
 import kotlinx.coroutines.CancellationException
@@ -35,7 +34,9 @@ internal class DaemonGuiBridge(
                 try {
                     val url = "ws://127.0.0.1:$port/attach?lifecycle=1" +
                         "&pid=${ProcessHandle.current().pid()}&v=${DaemonAttachProtocol.PROTOCOL_VERSION}"
-                    client.webSocket(url, request = { header(DaemonAttachProtocol.TOKEN_HEADER, secret) }) {
+                    client.webSocket(url) {
+                        // Prove the server knows the secret before sending anything (see DaemonProof).
+                        if (!DaemonProof.connect(this, secret)) return@webSocket
                         backoff = 250L
                         for (frame in incoming) {
                             if (frame !is Frame.Text) continue

@@ -14,7 +14,6 @@ import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.websocket.WebSockets
 import io.ktor.client.plugins.websocket.webSocket
-import io.ktor.client.request.header
 import io.ktor.websocket.close
 import io.ktor.websocket.Frame
 import io.ktor.websocket.readText
@@ -182,8 +181,9 @@ class DaemonSessionBridge(
         var backoff = 250L
         while (running) {
             try {
-                connectOnce()
-                backoff = 250L // reset after a clean session
+                // Reset only after a session with a daemon that proved itself: a listener that cannot
+                // must not be retried four times a second.
+                if (connectOnce()) backoff = 250L
             } catch (e: Exception) {
                 if (running) log.debug("attach connection dropped: {}", e.message)
             }
@@ -193,9 +193,10 @@ class DaemonSessionBridge(
         }
     }
 
-    private suspend fun connectOnce() {
-        // The secret travels in a header (not the query string) so it doesn't leak into request-line
-        // logs/proxies; pid (for window activation) and v (protocol skew) stay in the query.
+    /** One connection; true when the daemon proved it knows the secret. */
+    private suspend fun connectOnce(): Boolean {
+        var proved = false
+        // The secret never travels (see DaemonProof); pid (for window activation) and v (protocol skew) are in the query.
         val url = "ws://127.0.0.1:$attachPort/attach?pid=${ProcessHandle.current().pid()}" +
             "&v=${DaemonAttachProtocol.PROTOCOL_VERSION}"
         val out = Channel<String>(capacity = 1024)
@@ -203,7 +204,10 @@ class DaemonSessionBridge(
         // window's Share controls reach whichever attach socket is currently live.
         val shareSender = DaemonShareClient.Sender { m -> send(m) }
         try {
-            client.webSocket(url, request = { header(DaemonAttachProtocol.TOKEN_HEADER, secret) }) {
+            client.webSocket(url) {
+                // Prove the server knows the secret before sending anything (see DaemonProof).
+                proved = DaemonProof.connect(this, secret)
+                if (!proved) return@webSocket
                 outbox = out
                 DaemonShareClient.registerSender(shareSender)
                 // Settings observed while disconnected must be replayed on every live socket.
@@ -238,7 +242,7 @@ class DaemonSessionBridge(
             }
         } finally {
             // Spans the whole connect: if webSocket() throws BEFORE entering its block (daemon down
-            // during backoff, token/version rejected), the sender + outbox must still be cleared —
+            // during backoff, proof/version rejected), the sender + outbox must still be cleared —
             // otherwise every failed reconnect leaks a stale sender pointing at a dead channel.
             DaemonShareClient.clearSender(shareSender)
             out.close()
@@ -252,6 +256,7 @@ class DaemonSessionBridge(
                 issuedAutoOpen = false
             }
         }
+        return proved
     }
 
     internal suspend fun dispatch(msg: DaemonAttachProtocol.Server, sender: DaemonShareClient.Sender? = null) {

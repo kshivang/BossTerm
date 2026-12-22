@@ -5,7 +5,7 @@ import kotlinx.serialization.json.Json
 
 /**
  * Shared control-verb contract for the daemon's [DaemonControlChannel], used by both the daemon
- * (server) and [DaemonClient] (GUI). Verbs are newline-framed text: `<secret> <VERB> [json-arg]`;
+ * (server) and [DaemonClient] (GUI). Verbs are newline-framed text: `<client proof> <VERB> [json-arg]` after the [DaemonProof] exchange;
  * responses are `OK [json]` or `ERR <message>`. HELLO/PING are answered inside the channel; the
  * rest are dispatched to a handler backed by [SessionHost].
  */

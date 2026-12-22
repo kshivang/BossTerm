@@ -18,12 +18,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import org.slf4j.LoggerFactory
-import java.io.BufferedReader
-import java.io.InputStreamReader
-import java.io.OutputStreamWriter
-import java.net.InetAddress
-import java.net.Socket
-import java.nio.charset.StandardCharsets
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -73,23 +67,17 @@ fun runDaemon(args: Array<String>) {
         })
     }.onFailure { log.debug("Could not install SIGHUP handler: {}", it.message) }
 
-    // Single-instance guard, two layers. (1) The OS instance lock is the atomic arbiter: a
-    // GUI-spawned daemon racing a service-manager start (launchd RunAtLoad / systemd enable --now,
-    // which bypass the GUI's spawn lock) used to have BOTH daemons pass the probe below before
-    // either had bound its port — two tray icons, and the loser's port file clobbered the winner's.
-    // (2) The PING probe stays as a backstop against a live daemon from a build that predates the
-    // instance lock. Both paths exit 0: launchd's KeepAlive(SuccessfulExit=false) respawns a
-    // non-zero exit straight back into the same contention.
+    // Single-instance guard: the OS instance lock is the atomic arbiter. A GUI-spawned daemon racing a
+    // service-manager start (launchd RunAtLoad / systemd enable --now, which bypass the GUI's spawn
+    // lock) cannot both run — no two tray icons, no clobbered port file. Every daemon since v1.2.126
+    // takes it; the opt-in v1.2.120–125 daemons did not and are no longer detected. Exit 0:
+    // launchd's KeepAlive(SuccessfulExit=false) respawns a non-zero exit straight back into the
+    // same contention.
     if (!DaemonInstanceLock.tryAcquire()) {
         log.info("Another BossTerm daemon holds the instance lock; exiting (single-instance)")
         return
     }
     try {
-        if (liveDaemonPresent()) {
-            log.info("A BossTerm daemon is already running; exiting (single-instance)")
-            return
-        }
-
         val settings = SettingsManager.instance.settings.value
         val mcpServerRef = AtomicReference<DaemonMcpServer?>(null)
         val liveSessionSettings = DaemonColorSettings(SettingsManager.instance)
@@ -269,16 +257,4 @@ fun runDaemon(args: Array<String>) {
     } finally {
         DaemonInstanceLock.release()
     }
-}
-
-/** A legacy daemon without an instance lock still owns the profile, regardless of protocol. */
-private fun liveDaemonPresent(): Boolean {
-    val ep = DaemonControlChannel.readEndpoint() ?: return false
-    return runCatching {
-        Socket(InetAddress.getLoopbackAddress(), ep.port).use { s ->
-            s.soTimeout = 1500
-            OutputStreamWriter(s.getOutputStream(), StandardCharsets.UTF_8).apply { write("${ep.secret} PING\n"); flush() }
-            BufferedReader(InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8)).readLine()?.trim() == "PONG"
-        }
-    }.getOrDefault(false)
 }

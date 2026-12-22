@@ -1,13 +1,8 @@
 package ai.rever.bossterm.compose.daemon
 
-import java.io.BufferedReader
-import java.io.InputStreamReader
-import java.io.OutputStreamWriter
-import java.net.InetAddress
-import java.net.Socket
-import java.nio.charset.StandardCharsets
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -134,10 +129,10 @@ class DaemonInfraTest {
             assertEquals(64, ep.secret.length, "secret is 32 bytes hex")
 
             // Built-in verbs (authenticated).
-            assertTrue(request(port, "${ep.secret} HELLO")!!.startsWith("OK 9.9.9 7 "))
-            assertEquals("PONG", request(port, "${ep.secret} PING"))
+            assertTrue(controlRequest(port, ep.secret, "HELLO")!!.startsWith("OK 9.9.9 7 "))
+            assertEquals("PONG", controlRequest(port, ep.secret, "PING"))
             // Delegated verb with arg.
-            assertEquals("OK hi there", request(port, "${ep.secret} ECHO hi there"))
+            assertEquals("OK hi there", controlRequest(port, ep.secret, "ECHO hi there"))
         } finally {
             channel.stop()
         }
@@ -149,10 +144,10 @@ class DaemonInfraTest {
         try {
             val port = channel.start()
             // Wrong secret → server drops the connection without replying.
-            assertNull(request(port, "deadbeef PING"))
+            assertNull(controlRequest(port, "deadbeef", "PING"))
             // Sanity: the real secret still works.
             val ep = DaemonControlChannel.readEndpoint()!!
-            assertEquals("PONG", request(port, "${ep.secret} PING"))
+            assertEquals("PONG", controlRequest(port, ep.secret, "PING"))
         } finally {
             channel.stop()
         }
@@ -168,16 +163,6 @@ class DaemonInfraTest {
     }
 
     // ---- helpers ----
-
-    /** One request/response over a fresh loopback socket; null when the server closed without replying. */
-    private fun request(port: Int, line: String): String? =
-        Socket(InetAddress.getLoopbackAddress(), port).use { s ->
-            s.soTimeout = 2000
-            OutputStreamWriter(s.getOutputStream(), StandardCharsets.UTF_8).apply {
-                write(line); write("\n"); flush()
-            }
-            BufferedReader(InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8)).readLine()
-        }
 
     // ---- DaemonInstanceLock ----
 
@@ -198,6 +183,20 @@ class DaemonInfraTest {
         }
         // Released (old daemon exited) → the next daemon can take over.
         assertTrue(DaemonInstanceLock.tryAcquire())
+        DaemonInstanceLock.release()
+    }
+
+    @Test
+    fun `instance lock probe sees a held lock and leaves a free one free`() = withSettingsDir {
+        assertFalse(DaemonInstanceLock.isHeld(), "no lock file: no daemon")
+        try {
+            assertTrue(DaemonInstanceLock.tryAcquire())
+            assertTrue(DaemonInstanceLock.isHeld())
+        } finally {
+            DaemonInstanceLock.release()
+        }
+        assertFalse(DaemonInstanceLock.isHeld(), "released with its daemon")
+        assertTrue(DaemonInstanceLock.tryAcquire(), "the probe must not keep the lock")
         DaemonInstanceLock.release()
     }
 

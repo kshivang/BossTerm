@@ -37,11 +37,7 @@ object DaemonAttachProtocol {
     // v3 moves Output/Snapshot from JSON text frames to binary websocket frames ([BinaryFrame]) —
     // a v2 client would ignore binary frames entirely and render nothing, so reject at connect.
     // v4 adds atomic CloseGroup and group-scoped share management.
-    const val PROTOCOL_VERSION = 4
-
-    /** Header carrying the daemon control secret on the attach WS handshake (not a ?query= param, so
-     *  it doesn't leak into request-line logs / proxies). Shared by the GUI client and the daemon. */
-    const val TOKEN_HEADER = "X-BossTerm-Token"
+    const val PROTOCOL_VERSION = 5
 
     val json = Json { classDiscriminator = "t"; ignoreUnknownKeys = true; encodeDefaults = true }
 

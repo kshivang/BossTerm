@@ -22,14 +22,13 @@ import kotlinx.coroutines.channels.Channel
 import org.slf4j.LoggerFactory
 import java.net.InetSocketAddress
 import java.net.ServerSocket
-import java.security.MessageDigest
 
 /**
  * Serves the daemon's [SessionHost] sessions to attached GUI clients over a loopback WebSocket,
  * so the GUI can render and steer daemon-hosted terminals as if they were local. Each GUI mirrors
  * a session as a tab (`TabController.createRemoteSession`) fed by [DaemonAttachProtocol.Server.Output].
  *
- * Loopback + secret-gated (the daemon's control secret, presented in an authenticated header), so no E2E/approval
+ * Loopback + secret-gated (both ends prove they know the daemon's control secret, [DaemonProof]), so no E2E/approval
  * is needed — that's only for untrusted remote viewers ([ai.rever.bossterm.compose.share.MirrorShare]).
  * Output is pushed via each session's raw-output tap into a per-connection bounded drop-oldest
  * outbox, so a stalled GUI never blocks the PTY; a drop schedules a healing re-snapshot of the
@@ -93,9 +92,8 @@ class DaemonAttachServer(
             log.error("attach: invalid port {}", desiredPort)
             return -1
         }
-        // Refuse to start without a real secret — constantTimeEquals("", "") is true, so an empty
-        // secret would accept every (token-less) client. Not reachable today (secret is 32-byte
-        // SecureRandom), but fail loud rather than serve unauthenticated.
+        // Refuse to start without a real secret: an empty HMAC key is no secret at all. Not reachable
+        // today (secret is 32-byte SecureRandom), but fail loud rather than serve unauthenticated.
         if (secret.isEmpty()) {
             log.error("attach: refusing to start with an empty secret")
             return -1
@@ -140,16 +138,18 @@ class DaemonAttachServer(
             runCatching { ws.close() }
             return
         }
-        // Secret presented via a header (not a ?query= param) so it doesn't leak into request-line
-        // logging / proxies / the daemon's redirected stdout. Loopback-only either way.
-        val presented = ws.call.request.headers[DaemonAttachProtocol.TOKEN_HEADER] ?: ""
-        if (!constantTimeEquals(presented, secret)) {
-            log.warn("attach: rejected connection with bad token")
+        // The secret never crosses the socket (protocol v5): a mutual nonce/HMAC exchange proves both ends
+        // know it, so another local process on this port learns nothing it can replay. See [DaemonProof].
+        if (!DaemonProof.accept(ws, secret)) {
+            log.warn("attach: rejected connection that failed the challenge-response")
             runCatching { ws.close() }
             return
         }
-        // Attach-protocol skew check: a client sends ?v=<version>. A mismatched version means the GUI and daemon disagree on the wire shape — refuse
-        // rather than silently mis-render (the control channel has its own HELLO version handshake).
+
+        // Attach-protocol skew check, after the proof so a peer without the secret cannot probe the
+        // version: a client sends ?v=<version>. A mismatched version means the GUI and daemon disagree
+        // on the wire shape — refuse rather than silently mis-render (the control channel has its own
+        // HELLO version handshake).
         // Unversioned diagnostic clients are accepted; shipped GUIs always provide their version.
         val attachVer = ws.call.request.queryParameters["v"]
         if (attachVer != null && attachVer != DaemonAttachProtocol.PROTOCOL_VERSION.toString()) {
@@ -446,9 +446,6 @@ class DaemonAttachServer(
                 true
             }
         }.getOrDefault(false)
-
-    private fun constantTimeEquals(a: String, b: String): Boolean =
-        MessageDigest.isEqual(a.toByteArray(Charsets.UTF_8), b.toByteArray(Charsets.UTF_8))
 
     private companion object {
         const val HOST = "127.0.0.1"

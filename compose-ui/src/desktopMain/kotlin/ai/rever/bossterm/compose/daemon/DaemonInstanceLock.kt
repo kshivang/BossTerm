@@ -3,6 +3,7 @@ package ai.rever.bossterm.compose.daemon
 import java.io.RandomAccessFile
 import java.nio.channels.FileChannel
 import java.nio.channels.FileLock
+import java.nio.channels.OverlappingFileLockException
 
 /**
  * Process-lifetime OS file lock (`daemon.instance.lock`) marking "a daemon owns this settings dir".
@@ -44,6 +45,26 @@ object DaemonInstanceLock {
                 false
             }
         }.getOrDefault(false) // OverlappingFileLockException (same-JVM holder) lands here too
+    }
+
+    /**
+     * Whether a daemon holds the lock now. Probes by locking and releasing at once, so a daemon starting in
+     * that instant can lose its [tryAcquire] to the probe: call it only where nothing better tells, such as
+     * a daemon that cannot prove itself ([DaemonClient.isLive]). The file is owner-only, so another user
+     * cannot hold it to pass for a daemon.
+     */
+    @Synchronized
+    fun isHeld(): Boolean {
+        held?.takeIf { it.isValid }?.let { return true }
+        val file = BossTermPaths.daemonInstanceLockFile()
+        if (!file.exists()) return false
+        return runCatching {
+            RandomAccessFile(file, "rw").channel.use { ch ->
+                val lock = ch.tryLock() ?: return@use true
+                lock.release()
+                false
+            }
+        }.getOrElse { it is OverlappingFileLockException } // held elsewhere in this JVM
     }
 
     /** Release the lock (tests only — a real daemon holds it until process exit). */

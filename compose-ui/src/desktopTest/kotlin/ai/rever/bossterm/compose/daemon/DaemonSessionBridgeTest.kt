@@ -17,6 +17,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import java.net.ServerSocket
@@ -41,6 +42,7 @@ class DaemonSessionBridgeTest {
             install(WebSockets)
             routing {
                 webSocket("/attach") {
+                    if (!DaemonProof.accept(this, "test")) return@webSocket
                     send(Frame.Text(DaemonAttachProtocol.encodeServer(sessions)))
                     send(Frame.Text(DaemonAttachProtocol.encodeServer(groups)))
                     for (frame in incoming) {
@@ -78,6 +80,47 @@ class DaemonSessionBridgeTest {
             acknowledgeClose.complete(Unit)
             bridge.stop()
             server.stop(0, 500)
+            controller.disposeAll()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `a listener without the secret gets no proof, no queued request and cannot add tabs`() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val controller = TabController(TerminalSettings.DEFAULT, {}, parentScope = scope)
+        val splits = mutableStateMapOf<String, SplitViewState>()
+        val port = ServerSocket(0).use { it.localPort }
+        val secret = "session-bridge-secret"
+        val real = DaemonAttachProtocol.Server.SessionList(listOf(DaemonAttachProtocol.SessionMeta("real-session", "shell")))
+        val forged = DaemonAttachProtocol.Server.SessionList(listOf(DaemonAttachProtocol.SessionMeta("forged-session", "sudo")))
+        val listener = ImpostorAttachListener(port, forged)
+        val bridge = DaemonSessionBridge(controller, splits, port, secret, scope, Dispatchers.Unconfined)
+        try {
+            // A close issued while disconnected is replayed on the next connection: it must wait for a proven one.
+            bridge.dispatch(real)
+            bridge.dispatch(DaemonAttachProtocol.Server.GroupList(emptyList()))
+            assertTrue(bridge.closeTab(controller.tabs.single().id))
+            controller.closeTab(0)
+
+            listener.start()
+            bridge.start()
+            // Two connections: the bridge retries, and every attempt must hold back the same way.
+            withTimeout(10_000) { while (listener.connections.get() < 2 || listener.received.size < 2) delay(10) }
+
+            assertTrue(listener.received.all(DaemonProof::isNonce), "only nonces may reach an unproven listener, got ${listener.received}")
+            assertTrue((listener.received + listener.headers).none { it.contains(secret) }, "the secret must not be sent")
+            assertTrue(controller.tabs.isEmpty(), "an unproven listener must not put a terminal in front of the user")
+
+            // Failed proofs back off like any failed connection (250, 500, 1000 ms …) instead of
+            // retrying four times a second.
+            val before = listener.connections.get()
+            delay(1500)
+            val retries = listener.connections.get() - before
+            assertTrue(retries <= 3, "an unproven listener must be retried with backoff, got $retries retries in 1.5 s")
+        } finally {
+            bridge.stop()
+            listener.close()
             controller.disposeAll()
             scope.cancel()
         }

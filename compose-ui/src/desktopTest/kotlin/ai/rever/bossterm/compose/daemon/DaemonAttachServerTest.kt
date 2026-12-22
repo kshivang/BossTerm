@@ -10,7 +10,6 @@ import io.ktor.client.request.header
 import io.ktor.websocket.Frame
 import io.ktor.websocket.readText
 import io.ktor.websocket.send
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
@@ -51,7 +50,7 @@ class DaemonAttachServerTest {
                     var ok = false
                     runCatching {
                         withTimeout(10_000) {
-                            client.webSocket("ws://127.0.0.1:$port/attach", request = { header(DaemonAttachProtocol.TOKEN_HEADER, "s3cr3t-attach") }) {
+                            client.attach("ws://127.0.0.1:$port/attach", "s3cr3t-attach") {
                                 // wait until the session is alive, then send input to cat
                                 var sentInput = false
                                 for (frame in incoming) {
@@ -72,7 +71,7 @@ class DaemonAttachServerTest {
                                     }
                                     if (text.contains(marker)) { // echoed back → done
                                         markerCameAsBinary = frame is Frame.Binary
-                                        return@webSocket
+                                        return@attach
                                     }
                                 }
                             }
@@ -106,7 +105,7 @@ class DaemonAttachServerTest {
                     var ok = false
                     runCatching {
                         withTimeout(10_000) {
-                            client.webSocket("ws://127.0.0.1:$port/attach", request = { header(DaemonAttachProtocol.TOKEN_HEADER, "rz") }) {
+                            client.attach("ws://127.0.0.1:$port/attach", "rz") {
                                 var sent = false
                                 for (frame in incoming) {
                                     if (frame !is Frame.Text) continue
@@ -118,7 +117,7 @@ class DaemonAttachServerTest {
                                         )))
                                     }
                                     if (msg is DaemonAttachProtocol.Server.Resized && msg.id == id && msg.cols == 100 && msg.rows == 40) {
-                                        ok = true; return@webSocket
+                                        ok = true; return@attach
                                     }
                                 }
                             }
@@ -151,7 +150,7 @@ class DaemonAttachServerTest {
                     runCatching {
                         withTimeout(2500) {
                             // Correct token, but a present-but-mismatched ?v= must be refused (wire-skew).
-                            client.webSocket("ws://127.0.0.1:$port/attach?v=999999", request = { header(DaemonAttachProtocol.TOKEN_HEADER, "ver") }) {
+                            client.attach("ws://127.0.0.1:$port/attach?v=999999", "ver") {
                                 for (frame in incoming) { received = true; break }
                             }
                         }
@@ -184,7 +183,7 @@ class DaemonAttachServerTest {
                     var ok = false
                     runCatching {
                         withTimeout(10_000) {
-                            client.webSocket("ws://127.0.0.1:$port/attach", request = { header(DaemonAttachProtocol.TOKEN_HEADER, "mal") }) {
+                            client.attach("ws://127.0.0.1:$port/attach", "mal") {
                                 var poked = false
                                 for (frame in incoming) {
                                     val msg = decodeAny(frame) ?: continue
@@ -203,7 +202,7 @@ class DaemonAttachServerTest {
                                         is DaemonAttachProtocol.Server.Output -> msg.data
                                         else -> ""
                                     }
-                                    if (text.contains(marker)) { ok = true; return@webSocket }
+                                    if (text.contains(marker)) { ok = true; return@attach }
                                 }
                             }
                         }
@@ -233,13 +232,13 @@ class DaemonAttachServerTest {
             try {
                 runBlocking {
                     withTimeout(10_000) {
-                        client.webSocket("ws://127.0.0.1:$port/attach", request = { header(DaemonAttachProtocol.TOKEN_HEADER, "dc") }) {
+                        client.attach("ws://127.0.0.1:$port/attach", "dc") {
                             for (frame in incoming) {
                                 if (frame !is Frame.Text) continue
                                 val msg = DaemonAttachProtocol.decodeServer(frame.readText())
                                 if (msg is DaemonAttachProtocol.Server.SessionList) {
                                     assertTrue(server.clientCount >= 1, "client must be registered while attached")
-                                    return@webSocket // closes the socket → server finally runs
+                                    return@attach // closes the socket → server finally runs
                                 }
                             }
                         }
@@ -260,6 +259,107 @@ class DaemonAttachServerTest {
     }
 
     @Test
+    fun `attach ignores the secret in the retired token header`() {
+        // A client from before the challenge-response: it presents the right secret the old way and
+        // answers no challenge. It must get nothing but the daemon's nonce.
+        val host = SessionHost(TerminalSettings.DEFAULT)
+        val server = DaemonAttachServer(host, secret = "right")
+        try {
+            val port = server.start(desiredPort = 7745)
+            assertTrue(port > 0)
+            val client = HttpClient(CIO) { install(WebSockets) }
+            val frames = try {
+                runBlocking {
+                    val texts = mutableListOf<String>()
+                    runCatching {
+                        withTimeout(2500) {
+                            client.webSocket("ws://127.0.0.1:$port/attach", request = { header("X-BossTerm-Token", "right") }) {
+                                for (frame in incoming) if (frame is Frame.Text) texts += frame.readText()
+                            }
+                        }
+                    }
+                    texts
+                }
+            } finally {
+                client.close()
+            }
+            assertTrue(frames.size <= 1 && frames.all(DaemonProof::isNonce), "only the daemon's nonce may be sent, got $frames")
+            assertTrue(server.clientCount == 0, "an unproven connection is not a client")
+        } finally {
+            server.stop()
+            host.shutdownAll()
+        }
+    }
+
+    @Test
+    fun `a peer without the secret cannot probe the attach protocol version`() {
+        // Every version gets the same opening (a nonce) and the same end (closed after a bad proof):
+        // the version is checked only once the client proved it knows the secret.
+        val host = SessionHost(TerminalSettings.DEFAULT)
+        val server = DaemonAttachServer(host, secret = "right")
+        try {
+            val port = server.start(desiredPort = 7755)
+            assertTrue(port > 0)
+            val client = HttpClient(CIO) { install(WebSockets) }
+            try {
+                for (version in listOf(DaemonAttachProtocol.PROTOCOL_VERSION, 1, 999999)) {
+                    val opening = runBlocking {
+                        var first: String? = null
+                        runCatching {
+                            withTimeout(2500) {
+                                client.webSocket("ws://127.0.0.1:$port/attach?v=$version") {
+                                    first = (incoming.receiveCatching().getOrNull() as? Frame.Text)?.readText()
+                                }
+                            }
+                        }
+                        first
+                    }
+                    assertTrue(opening != null && DaemonProof.isNonce(opening), "v=$version must get the same nonce, got $opening")
+                }
+            } finally {
+                client.close()
+            }
+        } finally {
+            server.stop()
+            host.shutdownAll()
+        }
+    }
+
+    @Test
+    fun `attach proves the daemon's secret to the client and never sends it`() {
+        val host = SessionHost(TerminalSettings.DEFAULT)
+        val secret = "attach-secret-never-on-the-wire"
+        val server = DaemonAttachServer(host, secret = secret)
+        try {
+            val port = server.start(desiredPort = 7750)
+            assertTrue(port > 0)
+            RecordingRelay(port).use { relay ->
+                val client = HttpClient(CIO) { install(WebSockets) }
+                try {
+                    val proved = runBlocking {
+                        var ok = false
+                        withTimeout(5000) {
+                            client.webSocket("ws://127.0.0.1:${relay.port}/attach") {
+                                ok = DaemonProof.connect(this, secret)
+                                // The first attach frame arrives only once the daemon accepted the client's proof.
+                                for (frame in incoming) if (frame is Frame.Text) break
+                            }
+                        }
+                        ok
+                    }
+                    assertTrue(proved, "the daemon must prove it knows the secret")
+                    assertTrue(!relay.traffic().contains(secret), "the secret must not cross the socket")
+                } finally {
+                    client.close()
+                }
+            }
+        } finally {
+            server.stop()
+            host.shutdownAll()
+        }
+    }
+
+    @Test
     fun `attach rejects a bad token`() {
         val host = SessionHost(TerminalSettings.DEFAULT)
         val server = DaemonAttachServer(host, secret = "right")
@@ -272,7 +372,7 @@ class DaemonAttachServerTest {
                     var received = false
                     runCatching {
                         withTimeout(2500) {
-                            client.webSocket("ws://127.0.0.1:$port/attach", request = { header(DaemonAttachProtocol.TOKEN_HEADER, "wrong") }) {
+                            client.attach("ws://127.0.0.1:$port/attach", "wrong") {
                                 for (frame in incoming) { received = true; break }
                             }
                         }

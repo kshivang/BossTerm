@@ -8,7 +8,6 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.charset.StandardCharsets
-import java.security.MessageDigest
 import java.security.SecureRandom
 import kotlin.concurrent.thread
 
@@ -18,9 +17,17 @@ import kotlin.concurrent.thread
  * forwarder: a `ServerSocket` bound to loopback on an ephemeral port, gated by a per-launch
  * secret written (owner-only) to [BossTermPaths.daemonPortFile].
  *
- * Wire protocol (one request per connection, newline-framed UTF-8):
- *   client →  `<secret> <VERB> [arg]\n`
+ * Wire protocol (one request per connection, newline-framed UTF-8). The secret is never sent; both
+ * sides prove they know it, the daemon first ([DaemonProof]):
+ *   client →  `<client nonce>\n`
+ *   server →  `<daemon nonce> <daemon proof>\n`
+ *   client →  `<client proof> <VERB> [arg]\n`
  *   server →  `<response line>\n`  (then the connection closes)
+ *
+ * The client speaks first so that a client from before the exchange (control protocol 1, which sends
+ * `<secret> <VERB>` and reads one line) still gets a one-line answer: `HELLO` and `PING` are answered
+ * for it, so it sees a live daemon of another protocol and leaves it and its `daemon.port` alone.
+ * Nothing else is served that way, and only to a sender that already has the secret.
  *
  * High-bandwidth terminal I/O does NOT ride this socket — later phases mint share tokens and
  * stream over the existing share WebSocket. This channel stays small: handshake + lifecycle.
@@ -139,26 +146,31 @@ class DaemonControlChannel(
     private fun handle(client: Socket) {
         client.use { sock ->
             sock.soTimeout = 2000
-            val line = try {
-                // Bounded read: do NOT use readLine().take(MAX) — readLine() materializes the ENTIRE line
+            val reader = BufferedReader(InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8))
+            val writer = OutputStreamWriter(sock.getOutputStream(), StandardCharsets.UTF_8)
+            val rest = try {
+                // Bounded reads: do NOT use readLine().take(MAX) — readLine() materializes the ENTIRE line
                 // before take() trims it, so a local pre-auth peer (can open the loopback port but can't
                 // read the 0600 secret) could stream gigabytes with no newline and OOM the daemon. Read
                 // char-by-char and bail past the cap so memory is actually bounded.
-                readLineBounded(
-                    BufferedReader(InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8)),
-                    MAX_REQUEST_CHARS,
-                ) ?: return
+                val clientNonce = readLineBounded(reader, MAX_REQUEST_CHARS) ?: return
+                if (!DaemonProof.isNonce(clientNonce)) {
+                    answerPreProofClient(clientNonce, writer)
+                    return
+                }
+                val daemonNonce = DaemonProof.nonce()
+                writer.write("$daemonNonce ${DaemonProof.daemonProof(secret, clientNonce, daemonNonce)}\n"); writer.flush()
+                val request = readLineBounded(reader, MAX_REQUEST_CHARS) ?: return
+                val sp = request.indexOf(' ')
+                if (sp <= 0) return
+                if (!DaemonProof.matches(request.substring(0, sp), DaemonProof.clientProof(secret, daemonNonce, clientNonce))) {
+                    log.warn("Daemon control: rejected request with a bad proof")
+                    return
+                }
+                request.substring(sp + 1).trim()
             } catch (e: Exception) {
                 return
             }
-            val sp = line.indexOf(' ')
-            if (sp <= 0) return
-            val presented = line.substring(0, sp)
-            if (!secretMatches(presented)) {
-                log.warn("Daemon control: rejected request with bad secret")
-                return
-            }
-            val rest = line.substring(sp + 1).trim()
             val vsp = rest.indexOf(' ')
             val verb = (if (vsp < 0) rest else rest.substring(0, vsp)).uppercase()
             val arg = if (vsp < 0) "" else rest.substring(vsp + 1).trim()
@@ -169,41 +181,30 @@ class DaemonControlChannel(
                 "ERR ${e.message}"
             }
             runCatching {
-                OutputStreamWriter(sock.getOutputStream(), StandardCharsets.UTF_8).apply {
-                    write(response.replace('\r', ' ').replace('\n', ' '))
-                    write("\n")
-                    flush()
-                }
+                writer.write(response.replace('\r', ' ').replace('\n', ' '))
+                writer.write("\n")
+                writer.flush()
             }
         }
     }
 
     /**
-     * Read a single line of at most [max] chars WITHOUT first materializing an unbounded line (the OOM
-     * hazard of readLine().take(max), since the secret check happens after the read). Returns the line
-     * (newline stripped, CR tolerated), null on EOF before any char, or null if [max] is reached with no
-     * newline — in which case the caller drops the connection. The socket's soTimeout bounds idle reads.
+     * A client from before the challenge-response sends `<secret> <VERB>`. To one that has the secret,
+     * answer `HELLO` and `PING` only: it then sees a live daemon of another protocol and keeps away from
+     * it (the alternative, no answer, makes it delete this daemon's `daemon.port` and spawn another).
      */
-    private fun readLineBounded(reader: java.io.Reader, max: Int): String? {
-        val sb = StringBuilder()
-        var consumed = 0
-        while (true) {
-            val c = reader.read()
-            if (c == -1) return if (sb.isEmpty()) null else sb.toString()
-            // Bound TOTAL chars consumed — including the ignored '\r' — not just appended content.
-            // Otherwise a peer streaming endless '\r' (which we tolerate but never append) never trips
-            // the cap and pins the worker thread forever (soTimeout only bounds IDLE reads, not a steady
-            // byte stream); 16 such connections wedge the bounded pool. +1 headroom lets a full-length
-            // line's terminating '\n' still complete it.
-            if (++consumed > max + 1) return null // over cap → shed the connection
-            val ch = c.toChar()
-            when {
-                ch == '\n' -> return sb.toString()
-                ch == '\r' -> {} // tolerate CRLF (counted above)
-                sb.length >= max -> return null // content over cap with no newline → shed
-                else -> sb.append(ch)
-            }
+    private fun answerPreProofClient(line: String, writer: OutputStreamWriter) {
+        val sp = line.indexOf(' ')
+        if (sp <= 0 || !DaemonProof.matches(line.substring(0, sp), secret)) {
+            log.warn("Daemon control: rejected request without a proof")
+            return
         }
+        val verb = line.substring(sp + 1).trim().uppercase()
+        if (verb != "HELLO" && verb != "PING") {
+            log.warn("Daemon control: refused {} from a client without the challenge-response", verb)
+            return
+        }
+        writer.write(dispatch(verb, "") + "\n"); writer.flush()
     }
 
     private fun dispatch(verb: String, arg: String): String = when (verb) {
@@ -211,12 +212,6 @@ class DaemonControlChannel(
         "PING" -> "PONG"
         else -> onRequest(verb, arg)
     }
-
-    private fun secretMatches(presented: String): Boolean =
-        MessageDigest.isEqual(
-            presented.toByteArray(StandardCharsets.UTF_8),
-            secret.toByteArray(StandardCharsets.UTF_8),
-        )
 
     private fun writePortFile(port: Int, secret: String) {
         val file = BossTermPaths.daemonPortFile()
@@ -250,13 +245,44 @@ class DaemonControlChannel(
 
     companion object {
         /**
+         * Read a single line of at most [max] chars WITHOUT first materializing an unbounded line (the OOM
+         * hazard of readLine().take(max), since the proof check happens after the read). Returns the line
+         * (newline stripped, CR tolerated), null on EOF before any char, or null if [max] is reached with no
+         * newline — in which case the caller drops the connection. The socket's soTimeout bounds idle reads.
+         */
+        internal fun readLineBounded(reader: java.io.Reader, max: Int): String? {
+            val sb = StringBuilder()
+            var consumed = 0
+            while (true) {
+                val c = reader.read()
+                if (c == -1) return if (sb.isEmpty()) null else sb.toString()
+                // Bound TOTAL chars consumed — including the ignored '\r' — not just appended content.
+                // Otherwise a peer streaming endless '\r' (which we tolerate but never append) never trips
+                // the cap and pins the worker thread forever (soTimeout only bounds IDLE reads, not a steady
+                // byte stream); 16 such connections wedge the bounded pool. +1 headroom lets a full-length
+                // line's terminating '\n' still complete it.
+                if (++consumed > max + 1) return null // over cap → shed the connection
+                val ch = c.toChar()
+                when {
+                    ch == '\n' -> return sb.toString()
+                    ch == '\r' -> {} // tolerate CRLF (counted above)
+                    sb.length >= max -> return null // content over cap with no newline → shed
+                    else -> sb.append(ch)
+                }
+            }
+        }
+
+        /**
          * Control-protocol version — the ONLY cross-update compatibility signal between GUI and daemon
          * (the app version is informational; see [DaemonClient.isCompatibleLiveDaemon]). MUST be bumped
          * on any incompatible change to the verb set / framing OR to daemon behavior the GUI depends on,
          * so the HELLO handshake refuses a stale daemon left running across an app update instead of
          * attaching to old code. Phase 0: 1.
+         * 2: mutual challenge-response, the secret is no longer sent ([DaemonProof]). Later versions
+         *    must keep answering `HELLO` and `PING` through that exchange: it is how [DaemonClient] tells a
+         *    live daemon from a dead one's port.
          */
-        const val PROTOCOL_VERSION = 1
+        const val PROTOCOL_VERSION = 2
 
         /** Cap a control request so a misbehaving peer can't stream unbounded input. */
         private const val MAX_REQUEST_CHARS = 8192

@@ -4,8 +4,6 @@ import ai.rever.bossterm.compose.settings.TerminalSettings
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.websocket.WebSockets
-import io.ktor.client.plugins.websocket.webSocket
-import io.ktor.client.request.header
 import io.ktor.websocket.Frame
 import io.ktor.websocket.readText
 import kotlinx.coroutines.Dispatchers
@@ -65,7 +63,7 @@ class DaemonGuiBridgeTest {
         val windowFocus = AtomicInteger()
         val client = HttpClient(CIO) { install(WebSockets) }
         val window = launch(Dispatchers.IO) {
-            client.webSocket("ws://127.0.0.1:$port/attach", request = { header(DaemonAttachProtocol.TOKEN_HEADER, "activation") }) {
+            client.attach("ws://127.0.0.1:$port/attach", "activation") {
                 for (frame in incoming) {
                     if (frame is Frame.Text && DaemonAttachProtocol.decodeServer(frame.readText()) is DaemonAttachProtocol.Server.Focus) {
                         windowFocus.incrementAndGet()
@@ -101,9 +99,7 @@ class DaemonGuiBridgeTest {
         try {
             for ((token, version) in listOf("wrong" to DaemonAttachProtocol.PROTOCOL_VERSION, "activation" to -1)) {
                 withTimeout(5000) {
-                    client.webSocket("ws://127.0.0.1:$port/attach?lifecycle=1&v=$version", request = {
-                        header(DaemonAttachProtocol.TOKEN_HEADER, token)
-                    }) {
+                    client.attach("ws://127.0.0.1:$port/attach?lifecycle=1&v=$version", token) {
                         for (frame in incoming) {
                             assertTrue(frame !is Frame.Text, "rejected registration must not receive application messages")
                         }
@@ -116,6 +112,25 @@ class DaemonGuiBridgeTest {
             client.close()
             server.stop()
             host.close()
+        }
+    }
+
+    @Test
+    fun `a listener without the secret gets no proof and cannot activate the GUI`() = runBlocking {
+        val port = freePort()
+        val opens = AtomicInteger()
+        val listener = ImpostorAttachListener(port, DaemonAttachProtocol.Server.Focus).start()
+        val secret = "gui-bridge-secret"
+        val bridge = DaemonGuiBridge(port, secret, this, { opens.incrementAndGet() }, Dispatchers.Unconfined).start()
+        try {
+            // Two connections: the bridge retries, and every attempt must hold back the same way.
+            await { listener.connections.get() >= 2 && listener.received.size >= 2 }
+            assertEquals(0, opens.get(), "an unproven listener must not drive the GUI")
+            assertTrue(listener.received.all(DaemonProof::isNonce), "only nonces may reach an unproven listener, got ${listener.received}")
+            assertTrue((listener.received + listener.headers).none { it.contains(secret) }, "the secret must not be sent")
+        } finally {
+            bridge.cancelAndJoin()
+            listener.close()
         }
     }
 

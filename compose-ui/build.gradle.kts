@@ -140,7 +140,7 @@ kotlin {
                 implementation("io.ktor:ktor-server-websockets:$ktorVersion")
                 implementation("io.ktor:ktor-server-default-headers:$ktorVersion")
                 // QR code for the share dialog (pure-Java, no Android deps).
-                implementation("com.google.zxing:core:3.5.4")
+                implementation("com.google.zxing:core:3.6.0")
             }
         }
 
